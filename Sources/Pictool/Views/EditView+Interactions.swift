@@ -185,11 +185,15 @@ extension EditView {
         detectingFaces = true
         let level = sizeLevel
         let effect = mosaicEffect
+        let gen = previewGeneration
+        let targetURL = file.url
         Task {
             let rects = await Task.detached(priority: .userInitiated) {
                 FaceMosaicService.detectFaceRects(in: cg)
             }.value
             detectingFaces = false
+            // 若检测期间图像已旋转/翻转/拉直或已切换图片，丢弃旧坐标系结果避免错位打码
+            guard gen == previewGeneration, store.currentImage?.url == targetURL else { return }
             guard !rects.isEmpty else {
                 showStatusNotice("未检测到人脸")
                 return
@@ -241,7 +245,7 @@ extension EditView {
 
     func contextMenu(at point: CGPoint) -> NSMenu? {
         if draftAnchor != nil { commitDraft() }
-        guard let hit = hitTest(at: point, kinds: [.text, .brush, .mosaic, .shape]) else { return nil }
+        guard let hit = hitTest(at: point, kinds: [.text, .step, .brush, .mosaic, .shape]) else { return nil }
         if selectedID != hit { selectedID = hit }
         let menu = NSMenu()
         contextBoxes.removeAll()
@@ -449,6 +453,8 @@ extension EditView {
             )))
             selectedID = annotations.last?.id
         }
+        // onDisappear 调用 commitDraft 时 SwiftUI 不再触发 onChange(of: annotations)，必须显式落盘
+        persistSession()
     }
 
     func cancelDraft() {

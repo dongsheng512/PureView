@@ -141,6 +141,17 @@ extension ImageViewCanvas.Coordinator {
                 guard let self, self.pageAnimationGeneration == gen else { return }
                 self.pageController.completeTransition()
                 self.isLivePaging = false
+                // 动画期间若用户连按方向键切到其他图，补齐 selectedIndex 避免下次双指滑从旧页起跳
+                if !self.arrangedURLs.isEmpty {
+                    if (self.pageController.arrangedObjects as? [URL]) != self.arrangedURLs {
+                        self.pageController.arrangedObjects = self.arrangedURLs
+                    }
+                    if let cur = self.currentURL,
+                       let idx = self.arrangedURLs.firstIndex(of: cur),
+                       self.pageController.selectedIndex != idx {
+                        self.pageController.selectedIndex = idx
+                    }
+                }
                 self.scrollView.isHidden = false
             }
         })
@@ -207,8 +218,8 @@ extension ImageViewCanvas.Coordinator {
     func pageControllerDidEndLiveTransition(_ pageController: NSPageController) {
         pageController.completeTransition()
         isLivePaging = false
-        // 如果过渡期间列表变更过,此时补同步(避免向 NSPageController 赋空数组引发异常)
-        if !arrangedURLs.isEmpty, arrangedURLs.count != pageController.arrangedObjects.count {
+        // 如果过渡期间列表变更过(含同数量重排),此时补同步(避免向 NSPageController 赋空数组引发异常)
+        if !arrangedURLs.isEmpty, (pageController.arrangedObjects as? [URL]) != arrangedURLs {
             pageController.arrangedObjects = arrangedURLs
             if let cur = currentURL, let idx = arrangedURLs.firstIndex(of: cur) {
                 pageController.selectedIndex = idx

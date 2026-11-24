@@ -398,12 +398,13 @@ extension ImageViewCanvas.Coordinator {
             let full: NSImage? = await Task.detached(priority: .userInitiated) {
                 try? ImageLoader.decode(url: url, maxPixelSize: nil)
             }.value
+            // 仅当仍停留在同一张图且未取消时才重置 escalating 并执行回调，避免把新切换的图误缩放到 100%
+            guard !Task.isCancelled, self.currentURL == url else { return }
             defer {
                 self.escalating = false
                 completion()
             }
-            guard !Task.isCancelled, self.currentURL == url, let full,
-                  full.size.width > 0 else { return }
+            guard let full, full.size.width > 0 else { return }
             // 缩放动画进行中:推迟到动画结束再换图,手势全程零不连续。
             // (换图本身视觉无感,但叠在手势中途的任何时序误差都会被感知为"漂移")
             if self.zoomTarget != nil {

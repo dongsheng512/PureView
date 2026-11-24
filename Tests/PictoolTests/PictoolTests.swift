@@ -533,7 +533,8 @@ final class CropTransformTests: XCTestCase {
         return try XCTUnwrap(ctx.makeImage())
     }
 
-    /// 读取显示坐标系下的像素(行 0 = 显示顶部)
+    /// 读取显示坐标系下的像素(行 0 = 显示顶部)。
+    /// 注意：CGBitmapContext 的内存缓冲区本身就是 top-down（行 0 对应显示顶部），不能再做 h - 1 - y 翻转。
     private func pixel(at image: CGImage, x: Int, y: Int) throws -> (r: UInt8, g: UInt8, b: UInt8) {
         let w = image.width, h = image.height
         var buffer = [UInt8](repeating: 0, count: w * h * 4)
@@ -542,10 +543,8 @@ final class CropTransformTests: XCTestCase {
             space: CGColorSpaceCreateDeviceRGB(),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ))
-        // CG 上下文 y 向上:显示行 y 对应上下文行 h-1-y
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        let row = h - 1 - y
-        let offset = (row * w + x) * 4
+        let offset = (y * w + x) * 4
         return (buffer[offset], buffer[offset + 1], buffer[offset + 2])
     }
 
@@ -619,6 +618,78 @@ final class CropTransformTests: XCTestCase {
         let untouched = CropTransform.downscaled(small, longestSide: 100)
         XCTAssertEqual(untouched.width, small.width)
         XCTAssertEqual(untouched.height, small.height)
+    }
+
+    func testRotateMatchesImageLoaderClockwise() throws {
+        let image = try makeLeftRedRightBlue()
+        let cropRotated = CropTransform.apply(to: image, quarterTurns: 1, flipH: false, flipV: false,
+                                              straightenDegrees: 0)
+        let loaderRotated = try XCTUnwrap(ImageLoader.rotatedCW90(image))
+        XCTAssertEqual(cropRotated.width, loaderRotated.width)
+        XCTAssertEqual(cropRotated.height, loaderRotated.height)
+        for y in 0..<cropRotated.height {
+            let a = try pixel(at: cropRotated, x: 0, y: y)
+            let b = try pixel(at: loaderRotated, x: 0, y: y)
+            XCTAssertEqual(a.r, b.r)
+            XCTAssertEqual(a.g, b.g)
+            XCTAssertEqual(a.b, b.b)
+        }
+    }
+
+    func testFlipThenRotateMatchesAnnotationGeometry() throws {
+        // 2×2 图：左上红，其余黑
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 2, height: 2, bitsPerComponent: 8,
+                                          bytesPerRow: 8, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+        // 显示左上 = CG 坐标 (0, 1)
+        ctx.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 1, width: 1, height: 1))
+        let img = try XCTUnwrap(ctx.makeImage())
+
+        // 先水平翻转，再顺时针 90°：
+        // 归一化中心 (0.25, 0.25) -> flipH (0.75, 0.25) -> rotateCW90 (0.75, 0.75) = 右下像素 (1, 1)
+        var pt = CGPoint(x: 0.25, y: 0.25)
+        pt = MarkupGeometry.flipH(pt)
+        pt = MarkupGeometry.rotateCW90(pt)
+        let expectedX = Int((pt.x * 2).rounded(.down))
+        let expectedY = Int((pt.y * 2).rounded(.down))
+
+        let flipH = true
+        let q = CropTransform.quarterTurnsAfterRotation(0, flipH: flipH, flipV: false, clockwise: true)
+        let out = CropTransform.apply(to: img, quarterTurns: q, flipH: flipH, flipV: false,
+                                      straightenDegrees: 0)
+        let p = try pixel(at: out, x: expectedX, y: expectedY)
+        XCTAssertGreaterThan(p.r, 200, "先水平翻转再顺时针旋转90°后，像素应与标注几何落在同一象限")
+    }
+
+    func testGrayscaleImageTransformsAndWatermarkSucceed() throws {
+        // 4×2 灰度图：左半白(255)，右半黑(0)
+        let graySpace = CGColorSpaceCreateDeviceGray()
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 4, height: 2, bitsPerComponent: 8,
+                                          bytesPerRow: 4, space: graySpace,
+                                          bitmapInfo: CGImageAlphaInfo.none.rawValue))
+        ctx.setFillColor(gray: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+        ctx.setFillColor(gray: 0, alpha: 1)
+        ctx.fill(CGRect(x: 2, y: 0, width: 2, height: 2))
+        let grayImage = try XCTUnwrap(ctx.makeImage())
+
+        let rotated = CropTransform.apply(to: grayImage, quarterTurns: 1, flipH: false, flipV: false,
+                                          straightenDegrees: 0)
+        XCTAssertEqual(rotated.width, 2)
+        XCTAssertEqual(rotated.height, 4)
+        let top = try pixel(at: rotated, x: 0, y: 0)
+        let bottom = try pixel(at: rotated, x: 0, y: 3)
+        XCTAssertGreaterThan(top.r, 200)
+        XCTAssertLessThan(bottom.r, 50)
+
+        var wm = WatermarkSettings()
+        wm.enabled = true
+        wm.text = "TEST"
+        let stamped = WatermarkRenderer.stamp(wm, onto: grayImage)
+        XCTAssertEqual(stamped.colorSpace?.model, .rgb)
     }
 }
 
@@ -3274,5 +3345,152 @@ final class OptimizationRegressionTests: XCTestCase {
         coord.syncPageController(files: [], currentFile: nil)
         coord.syncPageController(files: [f1, f2], currentFile: f2)
         XCTAssertEqual(coord.pageController.selectedIndex, 1)
+    }
+}
+
+final class AuditRegressionTests: XCTestCase {
+
+    func testHorizontalAndVerticalLineShapeBounds() {
+        let canvas = CGSize(width: 800, height: 600)
+        let hBounds = MarkupGeometry.shapeBounds(
+            kind: .line,
+            from: CGPoint(x: 0.1, y: 0.5),
+            to: CGPoint(x: 0.9, y: 0.5),
+            widthFraction: 0.01,
+            canvasSize: canvas
+        )
+        XCTAssertNotNil(hBounds)
+        XCTAssertGreaterThan(hBounds?.width ?? 0, 0.8)
+        XCTAssertGreaterThan(hBounds?.height ?? 0, 0)
+
+        let vBounds = MarkupGeometry.shapeBounds(
+            kind: .line,
+            from: CGPoint(x: 0.5, y: 0.1),
+            to: CGPoint(x: 0.5, y: 0.9),
+            widthFraction: 0.01,
+            canvasSize: canvas
+        )
+        XCTAssertNotNil(vBounds)
+        XCTAssertGreaterThan(vBounds?.width ?? 0, 0)
+        XCTAssertGreaterThan(vBounds?.height ?? 0, 0.8)
+    }
+
+    func testParseEXIFDateRejectsAllZeroPlaceholder() {
+        XCTAssertNil(MetadataService.parseEXIFDate("0000:00:00 00:00:00"))
+        XCTAssertNil(MetadataService.parseEXIFDate("2025:13:45 25:61:61"))
+        XCTAssertNotNil(MetadataService.parseEXIFDate("2025:06:15 14:30:00"))
+    }
+
+    func testTiledWatermarkOffsetsCappedOnInvalidSpacingAndTallImage() {
+        let invalidOffsets = WatermarkLayout.tiledOffsets(
+            canvasSize: CGSize(width: 4000, height: 3000),
+            spacingFraction: 0
+        )
+        XCTAssertFalse(invalidOffsets.isEmpty)
+        XCTAssertLessThanOrEqual(invalidOffsets.count, 2000)
+
+        let tallOffsets = WatermarkLayout.tiledOffsets(
+            canvasSize: CGSize(width: 500, height: 20000),
+            spacingFraction: 0.28
+        )
+        XCTAssertFalse(tallOffsets.isEmpty)
+        XCTAssertLessThanOrEqual(tallOffsets.count, 2000)
+    }
+
+    func testImageAdjustmentPreservesDisplayP3ColorSpace() throws {
+        let p3 = try XCTUnwrap(CGColorSpace(name: CGColorSpace.displayP3))
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0,
+            space: p3,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        ))
+        ctx.setFillColor(CGColor(colorSpace: p3, components: [0.9, 0.2, 0.1, 1])!)
+        ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        let src = try XCTUnwrap(ctx.makeImage())
+
+        var adj = ImageAdjustments()
+        adj.exposure = 0.2
+        let out = ImageAdjustmentService.apply(adj, to: src)
+        XCTAssertEqual(out.colorSpace?.name, CGColorSpace.displayP3)
+    }
+
+    func testImageLoaderRotatedCW90SupportsGrayscale() throws {
+        let gray = CGColorSpaceCreateDeviceGray()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil, width: 6, height: 3, bitsPerComponent: 8, bytesPerRow: 6,
+            space: gray, bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ))
+        ctx.setFillColor(gray: 0.8, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 6, height: 3))
+        let cg = try XCTUnwrap(ctx.makeImage())
+        let rotated = ImageLoader.rotatedCW90(cg)
+        XCTAssertNotNil(rotated)
+        XCTAssertEqual(rotated?.width, 3)
+        XCTAssertEqual(rotated?.height, 6)
+    }
+
+    func testStepBubbleRendersOnBackgroundThreadWithCoreText() async throws {
+        let step = Annotation(kind: .step(anchor: CGPoint(x: 0.5, y: 0.5), number: 12, sizeFraction: 0.12, color: .palette(0)))
+        let img: CGImage? = await Task.detached(priority: .userInitiated) {
+            AnnotationRenderer.renderOverlay(annotations: [step], canvasSize: CGSize(width: 200, height: 200), base: nil)
+        }.value
+        XCTAssertNotNil(img)
+        XCTAssertEqual(img?.width, 200)
+    }
+
+    func testTransparentPNGExportsToJPEGWithWhiteBackground() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pictool-alpha-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // 全透明 16×16 PNG
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.clear(CGRect(x: 0, y: 0, width: 16, height: 16))
+        let transparent = try XCTUnwrap(ctx.makeImage())
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithURL(tmp as CFURL, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, transparent, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+
+        let jpegData = try CropService.encode(
+            sourceURL: tmp,
+            normalizedRect: CGRect(x: 0, y: 0, width: 1, height: 1),
+            format: .jpeg,
+            quality: 0.95
+        )
+        let src = try XCTUnwrap(CGImageSourceCreateWithData(jpegData as CFData, nil))
+        let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(src, 0, nil))
+
+        var buf = [UInt8](repeating: 0, count: 16 * 16 * 4)
+        let readCtx = try XCTUnwrap(CGContext(
+            data: &buf, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 16 * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        readCtx.draw(decoded, in: CGRect(x: 0, y: 0, width: 16, height: 16))
+        // 透明区域应为白底 (255,255,255)，而非纯黑 (0,0,0)
+        XCTAssertGreaterThan(buf[0], 240)
+        XCTAssertGreaterThan(buf[1], 240)
+        XCTAssertGreaterThan(buf[2], 240)
+    }
+
+    func testPruneHiddenMatchesTrailingSlashDifferences() {
+        let a = URL(fileURLWithPath: "/tmp/pictool-a.png")
+        let aWithSlash = URL(fileURLWithPath: "/tmp/pictool-a.png/")
+        let pruned = FolderListing.pruneHidden([aWithSlash], onDisk: [a])
+        XCTAssertEqual(pruned.count, 1)
+    }
+
+    func testQuarterTurnsAfterRotationFollowsD4Group() {
+        // 无翻转：顺时针 +1
+        XCTAssertEqual(CropTransform.quarterTurnsAfterRotation(0, flipH: false, flipV: false, clockwise: true), 1)
+        // 双翻转（180° 旋转）：与旋转可交换，顺时针 +1
+        XCTAssertEqual(CropTransform.quarterTurnsAfterRotation(0, flipH: true, flipV: true, clockwise: true), 1)
+        // 单翻转：反射变换，顺时针需 -1
+        XCTAssertEqual(CropTransform.quarterTurnsAfterRotation(0, flipH: true, flipV: false, clockwise: true), -1)
+        XCTAssertEqual(CropTransform.quarterTurnsAfterRotation(0, flipH: false, flipV: true, clockwise: false), 1)
     }
 }

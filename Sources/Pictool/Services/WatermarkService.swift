@@ -61,6 +61,9 @@ struct WatermarkSettings: Codable, Equatable, Sendable {
     /// 把用户选的 PNG 复制进 Application Support,偏好里只存这份稳定路径。
     static func installLogo(from source: URL) throws -> String {
         let dest = logoStorageURL
+        if source.standardizedFileURL.path == dest.standardizedFileURL.path {
+            return dest.path
+        }
         try FileManager.default.createDirectory(
             at: dest.deletingLastPathComponent(), withIntermediateDirectories: true
         )
@@ -104,10 +107,14 @@ enum WatermarkLayout {
         return CGPoint(x: x, y: y)
     }
 
-    /// 平铺网格:以画幅中心为原点,间距 tileSpacing×宽,覆盖到对角线长度(倾斜后仍铺满四角)
+    /// 平铺网格:以画幅中心为原点,间距 tileSpacing×宽,覆盖到对角线长度(倾斜后仍铺满四角)。
+    /// 限制最小间距与单轴最大格点数，避免非法配置或超长截图触发 OOM。
     static func tiledOffsets(canvasSize: CGSize, spacingFraction: CGFloat) -> [CGPoint] {
-        let step = max(1, spacingFraction * canvasSize.width)
+        guard canvasSize.width > 0, canvasSize.height > 0 else { return [] }
         let diagonal = hypot(canvasSize.width, canvasSize.height)
+        let safeFraction = max(0.05, spacingFraction)
+        let minStepForCap = diagonal / 20  // 单轴最多约 41 格，总计不超过 ~1681 格
+        let step = max(1, max(safeFraction * canvasSize.width, minStepForCap))
         var offsets: [CGPoint] = []
         var x = -diagonal
         while x <= diagonal {
@@ -124,6 +131,43 @@ enum WatermarkLayout {
 
 enum WatermarkRenderer {
 
+    private struct PreparedContent {
+        let logo: CGImage?
+        let lines: [CTLine]
+        let lineHeight: CGFloat
+        let ascent: CGFloat
+    }
+
+    private static func prepareContent(settings: WatermarkSettings,
+                                       fraction: CGFloat,
+                                       canvasSize: CGSize) -> PreparedContent {
+        if settings.useLogo, let logo = loadLogo(settings) {
+            return PreparedContent(logo: logo, lines: [], lineHeight: 0, ascent: 0)
+        }
+        let text = settings.trimmedText
+        let fontSize = fraction * canvasSize.width
+        guard !text.isEmpty, fontSize > 0 else {
+            return PreparedContent(logo: nil, lines: [], lineHeight: 0, ascent: 0)
+        }
+        let nsFont = NSFont.systemFont(ofSize: fontSize, weight: .medium)
+        let font = CTFontCreateWithFontDescriptor(nsFont.fontDescriptor, fontSize, nil)
+        let white = CGColor(gray: 1, alpha: 1)
+        let attrs: CFDictionary = [
+            kCTFontAttributeName: font,
+            kCTForegroundColorAttributeName: white,
+        ] as CFDictionary
+        let ctLines: [CTLine] = text.split(separator: "\n", omittingEmptySubsequences: false).compactMap { line in
+            guard let astr = CFAttributedStringCreate(nil, line as CFString, attrs) else { return nil }
+            return CTLineCreateWithAttributedString(astr)
+        }
+        return PreparedContent(
+            logo: nil,
+            lines: ctLines,
+            lineHeight: fontSize * 1.35,
+            ascent: CTFontGetAscent(font)
+        )
+    }
+
     /// 调用方传入常规方向(y 向上)的输出上下文。内部翻成 y 向下再画,
     /// 与 `WatermarkLayout.origin`(显示坐标,上小下大)及 `AnnotationRenderer.drawText` 对齐。
     static func draw(_ settings: WatermarkSettings, in ctx: CGContext, canvasSize: CGSize) {
@@ -137,8 +181,10 @@ enum WatermarkRenderer {
         ctx.setAlpha(CGFloat(min(max(settings.opacity, 0.05), 1)))
 
         let fraction = resolvedSizeFraction(settings: settings, canvasSize: canvasSize)
+        // 预先在循环外加载 Logo / 排版 CoreText 行，避免平铺时重复读盘与重建字体
+        let prepared = prepareContent(settings: settings, fraction: fraction, canvasSize: canvasSize)
         // 文字靠投影压在亮底上也能看清,不用描边(描边会和填充错位成两份字)。
-        if !(settings.useLogo && loadLogo(settings) != nil) {
+        if prepared.logo == nil {
             let shadowRadius = max(2, fraction * canvasSize.width * 0.12)
             ctx.setShadow(offset: CGSize(width: 0, height: 0), blur: shadowRadius,
                           color: NSColor.black.withAlphaComponent(0.55).cgColor)
@@ -154,14 +200,12 @@ enum WatermarkRenderer {
                     x: canvasSize.width / 2 + offset.x - contentSize.width / 2,
                     y: canvasSize.height / 2 + offset.y - contentSize.height / 2
                 )
-                drawContent(settings: settings, origin: origin, contentSize: contentSize,
-                            in: ctx, canvasSize: canvasSize)
+                drawPrepared(prepared, origin: origin, contentSize: contentSize, in: ctx)
             }
         } else {
             let origin = WatermarkLayout.origin(position: settings.position,
                                                 canvasSize: canvasSize, contentSize: contentSize)
-            drawContent(settings: settings, origin: origin, contentSize: contentSize,
-                        in: ctx, canvasSize: canvasSize)
+            drawPrepared(prepared, origin: origin, contentSize: contentSize, in: ctx)
         }
         ctx.restoreGState()
     }
@@ -188,7 +232,7 @@ enum WatermarkRenderer {
         let w = image.width, h = image.height
         guard let ctx = CGContext(
             data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-            space: image.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
+            space: CropTransform.safeRGBColorSpace(for: image.colorSpace),
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else { return image }
         let size = CGSize(width: w, height: h)
@@ -254,9 +298,9 @@ enum WatermarkRenderer {
     // MARK: 私有
 
     /// `origin` 为显示坐标(y 向下)的像素左上角。
-    private static func drawContent(settings: WatermarkSettings, origin: CGPoint,
-                                    contentSize: CGSize, in ctx: CGContext, canvasSize: CGSize) {
-        if settings.useLogo, let logo = loadLogo(settings) {
+    private static func drawPrepared(_ prepared: PreparedContent, origin: CGPoint,
+                                     contentSize: CGSize, in ctx: CGContext) {
+        if let logo = prepared.logo {
             ctx.saveGState()
             ctx.translateBy(x: origin.x, y: origin.y + contentSize.height)
             ctx.scaleBy(x: 1, y: -1)
@@ -264,39 +308,13 @@ enum WatermarkRenderer {
             ctx.restoreGState()
             return
         }
-        let text = settings.trimmedText
-        guard !text.isEmpty, canvasSize.width > 0, canvasSize.height > 0 else { return }
-        let fraction = resolvedSizeFraction(settings: settings, canvasSize: canvasSize)
-        let normalized = CGPoint(x: origin.x / canvasSize.width, y: origin.y / canvasSize.height)
-        drawWatermarkText(text, sizeFraction: fraction, topLeft: normalized,
-                          in: ctx, canvasSize: canvasSize)
-    }
-
-    /// 水印文字独立绘制:纯白填充,不走标记描边。上下文须已是 y 向下。
-    private static func drawWatermarkText(_ content: String, sizeFraction: CGFloat,
-                                          topLeft: CGPoint, in ctx: CGContext, canvasSize: CGSize) {
-        let fontSize = sizeFraction * canvasSize.width
-        guard fontSize > 0 else { return }
-        let nsFont = NSFont.systemFont(ofSize: fontSize, weight: .medium)
-        let font = CTFontCreateWithFontDescriptor(nsFont.fontDescriptor, fontSize, nil)
-        let lineHeight = fontSize * 1.35
-        let ascent = CTFontGetAscent(font)
-        let x = topLeft.x * canvasSize.width
-        let yTop = topLeft.y * canvasSize.height
-        let white = CGColor(gray: 1, alpha: 1)
-        for (i, line) in content.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
-            let baselineY = yTop + CGFloat(i) * lineHeight + ascent
+        for (i, ctLine) in prepared.lines.enumerated() {
+            let baselineY = origin.y + CGFloat(i) * prepared.lineHeight + prepared.ascent
             ctx.saveGState()
-            ctx.translateBy(x: x, y: baselineY)
+            ctx.translateBy(x: origin.x, y: baselineY)
             ctx.scaleBy(x: 1, y: -1)
-            if let astr = CFAttributedStringCreate(nil, line as CFString, [
-                kCTFontAttributeName: font,
-                kCTForegroundColorAttributeName: white,
-            ] as CFDictionary) {
-                let ctLine = CTLineCreateWithAttributedString(astr)
-                ctx.textPosition = .zero
-                CTLineDraw(ctLine, ctx)
-            }
+            ctx.textPosition = .zero
+            CTLineDraw(ctLine, ctx)
             ctx.restoreGState()
         }
     }

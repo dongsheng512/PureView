@@ -34,9 +34,18 @@ enum PrintService {
         ]
         let follower = PrintScaleFollower(info: info, imageSize: imgSize)
         if let window = NSApp.keyWindow ?? NSApp.mainWindow {
-            operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+            // runModal(for:...) 是异步非阻塞的，由 didRun 回调释放 follower，不能在此处立即 invalidate
+            follower.retainUntilFinished()
+            operation.runModal(
+                for: window,
+                delegate: follower,
+                didRun: #selector(PrintScaleFollower.printOperationDidRun(_:success:contextInfo:)),
+                contextInfo: nil
+            )
+        } else {
+            operation.run()
+            follower.invalidate()
         }
-        follower.invalidate()
     }
 
     // MARK: - 拼版(联系表)
@@ -86,6 +95,8 @@ enum PrintService {
         operation.printPanel.options = [.showsCopies, .showsPageRange, .showsPreview]
         if let window = NSApp.keyWindow ?? NSApp.mainWindow {
             operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+        } else {
+            operation.run()
         }
     }
 }
@@ -152,6 +163,7 @@ final class PrintPageView: NSView {
 /// 打印面板里改纸张或方向后,把缩放百分比重新设成「刚好铺满」。
 /// 用户拖过的百分比只在纸张没变时保留;纸一变,旧百分比会裁切或留出大块空白。
 private final class PrintScaleFollower: NSObject, @unchecked Sendable {
+    @MainActor private static var active: [ObjectIdentifier: PrintScaleFollower] = [:]
     private let imageSize: NSSize
     private var observations: [NSKeyValueObservation] = []
 
@@ -166,6 +178,18 @@ private final class PrintScaleFollower: NSObject, @unchecked Sendable {
                 self?.refit(info)
             },
         ]
+    }
+
+    @MainActor
+    func retainUntilFinished() {
+        Self.active[ObjectIdentifier(self)] = self
+    }
+
+    @MainActor
+    @objc func printOperationDidRun(_ operation: NSPrintOperation, success: Bool,
+                                    contextInfo: UnsafeMutableRawPointer?) {
+        invalidate()
+        Self.active.removeValue(forKey: ObjectIdentifier(self))
     }
 
     func invalidate() {

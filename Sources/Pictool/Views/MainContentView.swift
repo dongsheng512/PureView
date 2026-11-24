@@ -156,7 +156,8 @@ struct MainContentView: View {
         // 侧栏记忆/还原),退全屏自动还原。通知是全局的,按 object 认窗口,
         // 免得别的窗口(如打开面板)全屏时误判。
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didEnterFullScreenNotification)) { note in
-            guard (note.object as? NSWindow) === NSApp.keyWindow else { return }
+            guard let win = note.object as? NSWindow, !(win is NSPanel),
+                  win === hoverReferenceWindow || win.identifier?.rawValue == "main" else { return }
             isFullScreen = true
             if !store.isImmersive {
                 fullscreenLinkedImmersive = true
@@ -164,7 +165,8 @@ struct MainContentView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didExitFullScreenNotification)) { note in
-            guard (note.object as? NSWindow) === NSApp.keyWindow else { return }
+            guard let win = note.object as? NSWindow, !(win is NSPanel),
+                  win === hoverReferenceWindow || win.identifier?.rawValue == "main" else { return }
             isFullScreen = false
             if fullscreenLinkedImmersive, store.isImmersive {
                 fullscreenLinkedImmersive = false
@@ -591,6 +593,13 @@ struct MainContentView: View {
                                     isHoveringDivider = inside
                                     WindowMoveControl.setBackgroundMove(!inside && !store.isEditing)
                                     if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+                                }
+                                .onDisappear {
+                                    if isHoveringDivider {
+                                        isHoveringDivider = false
+                                        NSCursor.pop()
+                                        WindowMoveControl.setBackgroundMove(!store.isEditing)
+                                    }
                                 }
                         }
                         // 磨砂材质不做透明度动画(半透明会透出画布),Finder 同款纯滑动

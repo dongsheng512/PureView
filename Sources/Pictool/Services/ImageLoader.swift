@@ -111,11 +111,13 @@ enum ImageLoader {
         let outW = cg.height
         let outH = cg.width
         guard outW > 0, outH > 0 else { return nil }
-        let colorSpace = cg.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB)!
+        // 统一使用 8-bit premultiplied BGRA + RGB 色彩空间，避免透传 24-bit RGB / 非预乘 PNG / 索引色导致 CGContext 创建失败
+        let colorSpace = CropTransform.safeRGBColorSpace(for: cg.colorSpace)
         guard let ctx = CGContext(
             data: nil, width: outW, height: outH,
-            bitsPerComponent: cg.bitsPerComponent, bytesPerRow: 0,
-            space: colorSpace, bitmapInfo: cg.bitmapInfo.rawValue
+            bitsPerComponent: 8, bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         ) else { return nil }
         // 顺时针:源左上角 → 设备右上角。CTM = translate(0, srcW) ∘ rotate(-90°),
         // 绘制矩形必须用「源」尺寸(用输出尺寸会把图压扁)
@@ -156,10 +158,28 @@ enum ImageLoader {
         if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
             return cg
         }
-        return CGImageSourceCreateImageAtIndex(
+        guard let raw = CGImageSourceCreateImageAtIndex(
             source, 0,
             [kCGImageSourceShouldCacheImmediately: true, kCGImageSourceShouldCache: false] as CFDictionary
-        )
+        ) else { return nil }
+        // 回退路径同样按 EXIF 方向摆正，保持与 SourceFacts 坐标系一致
+        if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
+            return applyEXIFOrientation(orientation(from: props), to: raw)
+        }
+        return raw
+    }
+
+    private static func applyEXIFOrientation(_ orientation: Int, to cg: CGImage) -> CGImage {
+        switch orientation {
+        case 2: return CropTransform.apply(to: cg, quarterTurns: 0, flipH: true, flipV: false, straightenDegrees: 0)
+        case 3: return CropTransform.apply(to: cg, quarterTurns: 2, flipH: false, flipV: false, straightenDegrees: 0)
+        case 4: return CropTransform.apply(to: cg, quarterTurns: 0, flipH: false, flipV: true, straightenDegrees: 0)
+        case 5: return CropTransform.apply(to: cg, quarterTurns: 1, flipH: true, flipV: false, straightenDegrees: 0)
+        case 6: return CropTransform.apply(to: cg, quarterTurns: 1, flipH: false, flipV: false, straightenDegrees: 0)
+        case 7: return CropTransform.apply(to: cg, quarterTurns: 3, flipH: true, flipV: false, straightenDegrees: 0)
+        case 8: return CropTransform.apply(to: cg, quarterTurns: 3, flipH: false, flipV: false, straightenDegrees: 0)
+        default: return cg
+        }
     }
 }
 
@@ -168,9 +188,18 @@ final class DisplayImageCache: @unchecked Sendable {
 
     static let shared = DisplayImageCache()
 
+    private final class InFlightDecode {
+        let token = UUID()
+        let maxPixelSize: CGFloat
+        var waiters: [(DisplayImageRecord?) -> Void] = []
+        init(maxPixelSize: CGFloat) { self.maxPixelSize = maxPixelSize }
+    }
+
     private let cache = NSCache<NSURL, DisplayImageRecord>()
     private let lock = NSLock()
-    private var inFlight: [NSURL: [(DisplayImageRecord?) -> Void]] = [:]
+    private var inFlight: [NSURL: InFlightDecode] = [:]
+    /// 每个 URL 的失效版本号，防止覆盖写回后旧后台解码把过期位图重新写入缓存
+    private var generations: [NSURL: UInt64] = [:]
     /// 内存压力源必须强持有,否则会被立刻释放、回调永不触发
     private var pressureSource: DispatchSourceMemoryPressure?
 
@@ -180,6 +209,10 @@ final class DisplayImageCache: @unchecked Sendable {
         cache.totalCostLimit = 250 * 1024 * 1024
         cache.evictsObjectsWithDiscardedContent = true
         installMemoryPressureSource()
+    }
+
+    private func cacheKey(for url: URL) -> NSURL {
+        url.standardizedFileURL as NSURL
     }
 
     /// 系统一报警就主动放。之前这里只有一个空方法体,等于完全依赖 NSCache 自行逐出——
@@ -202,11 +235,11 @@ final class DisplayImageCache: @unchecked Sendable {
 
     func cancelAll() {
         lock.lock()
-        let abandoned = inFlight
+        let abandoned = Array(inFlight.values)
         inFlight.removeAll()
         lock.unlock()
         // 唤醒等待者:withCheckedContinuation 不响应取消,直接丢弃会让 Task 永久挂起
-        for waiters in abandoned.values { for waiter in waiters { waiter(nil) } }
+        for entry in abandoned { for waiter in entry.waiters { waiter(nil) } }
     }
 
     func clearIfMemoryPressure() {
@@ -214,16 +247,22 @@ final class DisplayImageCache: @unchecked Sendable {
         cancelAll()
     }
 
-    /// 源文件被覆盖写回后移除旧缓存,避免退出编辑回到画布时继续命中修改前的位图。
+    /// 源文件被覆盖写回后移除旧缓存并递增版本号,避免退出编辑回到画布时被旧后台解码污染。
     func invalidate(url: URL) {
+        let key = cacheKey(for: url)
         lock.lock()
+        generations[key, default: 0] &+= 1
+        cache.removeObject(forKey: key)
         cache.removeObject(forKey: url as NSURL)
-        cache.removeObject(forKey: url.standardizedFileURL as NSURL)
+        let abandoned = inFlight.removeValue(forKey: key)
         lock.unlock()
+        if let abandoned {
+            for waiter in abandoned.waiters { waiter(nil) }
+        }
     }
 
     func cached(url: URL, requestedMaxPixel: CGFloat) -> (image: NSImage, facts: ImageLoader.SourceFacts)? {
-        guard let rec = cache.object(forKey: url as NSURL) else { return nil }
+        guard let rec = cache.object(forKey: cacheKey(for: url)) else { return nil }
         guard ImageLoader.cachedSatisfies(
             cachedMaxPixel: rec.maxPixelSize,
             truePixelMax: rec.facts.maxPixel,
@@ -249,7 +288,7 @@ final class DisplayImageCache: @unchecked Sendable {
     }
 
     private func enqueue(url: URL, maxPixelSize: CGFloat, completion: @escaping (DisplayImageRecord?) -> Void) {
-        let key = url as NSURL
+        let key = cacheKey(for: url)
         lock.lock()
         if let rec = cache.object(forKey: key),
            ImageLoader.cachedSatisfies(
@@ -261,10 +300,21 @@ final class DisplayImageCache: @unchecked Sendable {
             completion(rec)
             return
         }
-        inFlight[key, default: []].append(completion)
-        let needsStart = inFlight[key]?.count == 1
+        // 仅当在飞任务的分辨率足以满足本次请求时合并；否则升格启动更高分辨率的解码并接管所有等待者
+        if let existing = inFlight[key], existing.maxPixelSize + 0.5 >= maxPixelSize {
+            existing.waiters.append(completion)
+            lock.unlock()
+            return
+        }
+        let upgraded = InFlightDecode(maxPixelSize: maxPixelSize)
+        if let previous = inFlight[key] {
+            upgraded.waiters = previous.waiters
+        }
+        upgraded.waiters.append(completion)
+        inFlight[key] = upgraded
+        let token = upgraded.token
+        let gen = generations[key, default: 0]
         lock.unlock()
-        guard needsStart else { return }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -273,22 +323,35 @@ final class DisplayImageCache: @unchecked Sendable {
             if let decoded {
                 let record = DisplayImageRecord(image: decoded.image, facts: decoded.facts, maxPixelSize: maxPixelSize)
                 rec = record
-                let px = decoded.image.representations.first
-                let cost = (px?.pixelsWide ?? 0) * (px?.pixelsHigh ?? 0) * 4
-                self.lock.lock()
-                if let existing = self.cache.object(forKey: key),
-                   let existingMax = existing.maxPixelSize,
-                   existingMax + 0.5 >= maxPixelSize {
-                    self.lock.unlock()
+                let cost: Int
+                if let cg = decoded.image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                    cost = cg.bytesPerRow * cg.height
                 } else {
-                    self.cache.setObject(record, forKey: key, cost: max(cost, 1))
-                    self.lock.unlock()
+                    cost = Int(decoded.image.size.width * decoded.image.size.height * 4)
                 }
+                self.lock.lock()
+                let isCurrentGen = self.generations[key, default: 0] == gen
+                if isCurrentGen {
+                    if let existing = self.cache.object(forKey: key),
+                       let existingMax = existing.maxPixelSize,
+                       existingMax + 0.5 >= maxPixelSize {
+                        // 已有更高清版本，保留
+                    } else {
+                        self.cache.setObject(record, forKey: key, cost: max(cost, 1))
+                    }
+                }
+                self.lock.unlock()
             } else {
                 rec = nil
             }
             self.lock.lock()
-            let waiters = self.inFlight.removeValue(forKey: key) ?? []
+            let waiters: [(DisplayImageRecord?) -> Void]
+            if let current = self.inFlight[key], current.token == token {
+                self.inFlight.removeValue(forKey: key)
+                waiters = current.waiters
+            } else {
+                waiters = []
+            }
             self.lock.unlock()
             for waiter in waiters { waiter(rec) }
         }

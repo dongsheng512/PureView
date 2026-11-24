@@ -172,7 +172,9 @@ enum FolderListing {
     }
 
     static func pruneHidden(_ hidden: Set<URL>, onDisk: Set<URL>) -> Set<URL> {
-        hidden.intersection(onDisk)
+        guard !hidden.isEmpty else { return [] }
+        let onDiskKeys = Set(onDisk.map(pathKey))
+        return Set(hidden.filter { onDiskKeys.contains(pathKey($0)) })
     }
 }
 

@@ -86,14 +86,18 @@ final class CanvasClipView: NSClipView {
         }
 #endif
         if mods.contains(.command) || mods.contains(.option) {
-            // 以光标为锚点缩放(与捏合语义一致)
-            onZoomDelta?(event.scrollingDeltaY * 0.01, convert(event.locationInWindow, from: nil))
+            // 以光标为锚点缩放(与捏合语义一致)，转为 clip 视口本地坐标 (0...bounds.size)
+            let raw = convert(event.locationInWindow, from: nil)
+            let anchor = CGPoint(x: raw.x - bounds.origin.x, y: raw.y - bounds.origin.y)
+            onZoomDelta?(event.scrollingDeltaY * 0.01, anchor)
             return
         }
 #if DEBUG
         // 漂移实验开关:普通滚轮走捏合同一缩放路径,用真实 HID 事件验证锚定
         if ProcessInfo.processInfo.arguments.contains("--zoom-scroll-test") {
-            onZoomDelta?(event.scrollingDeltaY * 0.01, convert(event.locationInWindow, from: nil))
+            let raw = convert(event.locationInWindow, from: nil)
+            let anchor = CGPoint(x: raw.x - bounds.origin.x, y: raw.y - bounds.origin.y)
+            onZoomDelta?(event.scrollingDeltaY * 0.01, anchor)
             return
         }
 #endif
@@ -318,14 +322,16 @@ final class CanvasImageView: NSImageView {
             return
         }
         dragMode = .undecided
-        mouseDownPoint = convert(event.locationInWindow, from: nil)
+        // 使用窗口坐标而非 documentView 本地坐标：平移时 clipView.bounds.origin 会变化，
+        // 若用 documentView 本地坐标记录 lastDragPoint，下一帧增量会反向跳变导致剧烈抖动。
+        mouseDownPoint = event.locationInWindow
         lastDragPoint = mouseDownPoint
         swipeTotalDX = 0
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let start = mouseDownPoint, let last = lastDragPoint else { return }
-        let current = convert(event.locationInWindow, from: nil)
+        let current = event.locationInWindow
         let total = CGSize(width: current.x - start.x, height: current.y - start.y)
 
         if dragMode == .undecided {

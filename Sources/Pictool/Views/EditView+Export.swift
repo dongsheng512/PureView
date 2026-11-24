@@ -59,7 +59,9 @@ extension EditView {
         annotations = annotations.map { MarkupGeometry.mapped($0, map) }
         selection = cw ? MarkupGeometry.mappedRectCW90(selection)
                        : MarkupGeometry.mappedRectCCW90(selection)
-        quarterTurns += cw ? 1 : -1
+        quarterTurns = CropTransform.quarterTurnsAfterRotation(
+            quarterTurns, flipH: flipH, flipV: flipV, clockwise: cw
+        )
         rebuildTransformedPreview()
     }
 
@@ -188,6 +190,10 @@ extension EditView {
 
     func rebuildTransformedPreview(finishStraightening: Bool = false) {
         guard let base = basePreview else { return }
+        // 几何变更立即作废在飞的调色预览任务，避免旧方向位图覆盖新方向预览
+        adjustRebuildTask?.cancel()
+        adjustRebuildTask = nil
+        adjustGeneration += 1
         previewGeneration += 1
         let gen = previewGeneration
         let turns = quarterTurns, fh = flipH, fv = flipV, deg = straighten, adj = adjustments
@@ -487,10 +493,11 @@ extension EditView {
     @MainActor
     func save(data: Data, overwrite: Bool, format: CropFormat, dest: URL?) {
         if overwrite {
+            let temp = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension(format.fileExtension)
+            defer { try? FileManager.default.removeItem(at: temp) }
             do {
-                let temp = FileManager.default.temporaryDirectory
-                    .appendingPathComponent(UUID().uuidString)
-                    .appendingPathExtension(format.fileExtension)
                 try data.write(to: temp, options: .atomic)
                 if try FileManager.default.replaceItemAt(file.url, withItemAt: temp) == nil {
                     errorMessage = "替换原文件失败"
@@ -506,7 +513,10 @@ extension EditView {
                 adjustments = ImageAdjustments()
                 annotationStore.setSession(EditSession(), for: file.url)
                 store.didOverwriteImage(file.url)
-                onClose()
+                // 若导出期间用户已切换到其他图片，不关闭当前正在编辑的新图片
+                if store.currentImage?.url == file.url {
+                    onClose()
+                }
             } catch {
                 errorMessage = error.localizedDescription
             }

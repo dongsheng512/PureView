@@ -354,11 +354,14 @@ struct ThumbCell: View {
             let loaded = await ThumbnailProvider.shared.asyncThumbnail(
                 for: file.url, maxPixel: 180, isVisible: isVisible
             )
-            loadedRevision = revision
+            // 切换目录 / cancelAll 触发的取消不应把正常图片永久标为解码失败
+            guard !Task.isCancelled else { return }
             if let loaded {
+                loadedRevision = revision
                 thumb = loaded
                 failed = false
             } else {
+                loadedRevision = revision
                 thumb = nil
                 failed = true
             }

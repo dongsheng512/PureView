@@ -6,9 +6,25 @@ extension Notification.Name {
     static let openExternalURLs = Notification.Name("openExternalURLs")
 }
 
+@MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
     weak var store: FolderStore?
     weak var annotations: AnnotationStore?
+    /// 冷启动时 openFile(s) 可能早于 MainContentView.onAppear 到达，先暂存待 bind 时消费
+    private var pendingURLs: [URL] = []
+
+    func bind(store: FolderStore, annotations: AnnotationStore) {
+        self.store = store
+        self.annotations = annotations
+        store.onImageDeleted = { [weak annotations] url in
+            annotations?.setSession(EditSession(), for: url)
+        }
+        if !pendingURLs.isEmpty {
+            let queued = pendingURLs
+            pendingURLs.removeAll()
+            dispatch(urls: queued, to: store)
+        }
+    }
 
     func application(_ application: NSApplication, openFile filename: String) -> Bool {
         let url = URL(fileURLWithPath: filename)
@@ -39,23 +55,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func handle(urls: [URL]) {
-        guard let store = store else {
-            // 尚未初始化时先发通知，MainContentView 会在 onReceive 中处理
-            NotificationCenter.default.post(name: .openExternalURLs, object: urls)
+        guard let store else {
+            pendingURLs.append(contentsOf: urls)
             return
         }
-        Task { @MainActor in
-            let imageURLs = urls.filter { ImageDiscovery.isImageFile($0) }
-            let dirURLs = urls.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
-            if !imageURLs.isEmpty {
-                store.revealExternalImages(imageURLs)
-            } else if let dir = dirURLs.first {
-                store.openFolder(dir)
-            }
-            NSApp.activate()
-            if let w = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: { $0.identifier?.rawValue == "main" }) {
-                w.makeKeyAndOrderFront(nil)
-            }
+        dispatch(urls: urls, to: store)
+    }
+
+    private func dispatch(urls: [URL], to store: FolderStore) {
+        let imageURLs = urls.filter { ImageDiscovery.isImageFile($0) }
+        let dirURLs = urls.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true }
+        if !imageURLs.isEmpty {
+            store.revealExternalImages(imageURLs)
+        } else if let dir = dirURLs.first {
+            store.openFolder(dir)
+        }
+        NSApp.activate()
+        if let w = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first(where: { $0.identifier?.rawValue == "main" }) {
+            w.makeKeyAndOrderFront(nil)
         }
     }
 }
@@ -78,22 +95,7 @@ struct PictoolApp: App {
                 .environment(annotations)
                 .ignoresSafeArea(.container, edges: .top)
                 .onAppear {
-                    delegate.store = store
-                    delegate.annotations = annotations
-                }
-                .onReceive(NotificationCenter.default.publisher(for: .openExternalURLs)) { note in
-                    if let urls = note.object as? [URL] {
-                        if urls.count == 1, let url = urls.first {
-                            var isDir: ObjCBool = false
-                            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                                store.openFolder(url)
-                            } else {
-                                store.revealExternalImages(urls)
-                            }
-                        } else {
-                            store.revealExternalImages(urls)
-                        }
-                    }
+                    delegate.bind(store: store, annotations: annotations)
                 }
         }
         .windowStyle(.hiddenTitleBar)

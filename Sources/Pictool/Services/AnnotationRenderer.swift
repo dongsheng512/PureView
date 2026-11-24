@@ -101,8 +101,8 @@ enum AnnotationRenderer {
         let circleRect = CGRect(x: center.x - radius, y: center.y - radius, width: diameter, height: diameter)
 
         ctx.saveGState()
-        // 轻微阴影让气泡从复杂截图里浮出来
-        ctx.setShadow(offset: CGSize(width: 0, height: max(1, diameter * 0.04)),
+        // 轻微阴影让气泡从复杂截图里浮出来（CGContext shadow offset 位于默认用户空间 y 向上，负值向下投影）
+        ctx.setShadow(offset: CGSize(width: 0, height: -max(1, diameter * 0.04)),
                       blur: max(2, diameter * 0.12),
                       color: NSColor.black.withAlphaComponent(0.30).cgColor)
         ctx.setFillColor(MarkPalette.nsColor(color).cgColor)
@@ -117,25 +117,30 @@ enum AnnotationRenderer {
         ctx.strokeEllipse(in: circleRect.insetBy(dx: ringWidth / 2, dy: ringWidth / 2))
         ctx.restoreGState()
 
-        // 居中数字(多位数略缩字号避免撑出圆外)
+        // 居中数字(多位数略缩字号避免撑出圆外)。全程使用线程安全的 CoreText，避免后台线程调用 AppKit TextKit。
         let label = "\(number)"
         let fontRatio: CGFloat = label.count >= 2 ? 0.46 : 0.56
-        let font = NSFont.systemFont(ofSize: diameter * fontRatio, weight: .bold)
-        let textColor: NSColor = MarkPalette.isLight(color) ? .black : .white
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: textColor,
-        ]
-        let attributed = NSAttributedString(string: label, attributes: attrs)
-        let textSize = attributed.size()
-        let textOrigin = CGPoint(
-            x: center.x - textSize.width / 2,
-            y: center.y - textSize.height / 2
-        )
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
-        attributed.draw(at: textOrigin)
-        NSGraphicsContext.restoreGraphicsState()
+        let fontSize = diameter * fontRatio
+        let nsFont = NSFont.systemFont(ofSize: fontSize, weight: .bold)
+        let ctFont = CTFontCreateWithFontDescriptor(nsFont.fontDescriptor, fontSize, nil)
+        let textColor = (MarkPalette.isLight(color) ? NSColor.black : NSColor.white).cgColor
+        guard let astr = CFAttributedStringCreate(nil, label as CFString, [
+            kCTFontAttributeName: ctFont,
+            kCTForegroundColorAttributeName: textColor,
+        ] as CFDictionary) else { return }
+        let ctLine = CTLineCreateWithAttributedString(astr)
+        var ascent: CGFloat = 0
+        var descent: CGFloat = 0
+        var leading: CGFloat = 0
+        let lineWidth = CGFloat(CTLineGetTypographicBounds(ctLine, &ascent, &descent, &leading))
+        let capHeight = CTFontGetCapHeight(ctFont)
+        // 当前 ctx 已翻为 y 向下；先平移到数字基线居中处，再局部翻正 y 供 CTLineDraw 绘制
+        ctx.saveGState()
+        ctx.translateBy(x: center.x - lineWidth / 2, y: center.y + capHeight / 2)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.textPosition = .zero
+        CTLineDraw(ctLine, ctx)
+        ctx.restoreGState()
     }
 
     /// 形状:支持描边与可选半透明填充(矩形/椭圆);箭头为线段 + 实心三角头。显示坐标(y 向下)上下文。
@@ -321,8 +326,10 @@ enum AnnotationRenderer {
         filter.setValue(clamped, forKey: kCIInputImageKey)
         filter.setValue(blockPx, forKey: kCIInputScaleKey)
         filter.setValue(CIVector(x: 0, y: 0), forKey: kCIInputCenterKey)
+        let outColorSpace = CropTransform.safeRGBColorSpace(for: base.colorSpace)
         guard let output = filter.outputImage?.cropped(to: input.extent),
-              let result = ciContext.createCGImage(output, from: input.extent) else { return nil }
+              let result = ciContext.createCGImage(output, from: input.extent,
+                                                   format: .RGBA8, colorSpace: outColorSpace) else { return nil }
         if cache {
             effectCache.setObject(EffectCacheEntry(base: base, image: result), forKey: cacheKey,
                                   cost: base.bytesPerRow * base.height * 2)
@@ -341,8 +348,10 @@ enum AnnotationRenderer {
         guard let filter = CIFilter(name: "CIGaussianBlur") else { return nil }
         filter.setValue(clamped, forKey: kCIInputImageKey)
         filter.setValue(radiusFraction * CGFloat(base.width), forKey: kCIInputRadiusKey)
-        guard let output = filter.outputImage?.cropped(to: input.extent) else { return nil }
-        guard let result = ciContext.createCGImage(output, from: input.extent) else { return nil }
+        let outColorSpace = CropTransform.safeRGBColorSpace(for: base.colorSpace)
+        guard let output = filter.outputImage?.cropped(to: input.extent),
+              let result = ciContext.createCGImage(output, from: input.extent,
+                                                   format: .RGBA8, colorSpace: outColorSpace) else { return nil }
         if cache {
             effectCache.setObject(EffectCacheEntry(base: base, image: result), forKey: cacheKey,
                                   cost: base.bytesPerRow * base.height * 2)

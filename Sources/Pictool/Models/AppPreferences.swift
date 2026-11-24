@@ -580,7 +580,7 @@ enum RecentFolders {
             var stale = false
             if let resolved = try? URL(
                 resolvingBookmarkData: data,
-                options: [],
+                options: [.withoutUI, .withoutMounting],
                 relativeTo: nil,
                 bookmarkDataIsStale: &stale
             ) {

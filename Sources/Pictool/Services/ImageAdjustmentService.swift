@@ -55,6 +55,9 @@ enum ImageAdjustmentService {
             if let output = filter.outputImage { ci = output }
         }
 
-        return ciContext.createCGImage(ci.cropped(to: extent), from: extent) ?? image
+        let outColorSpace = CropTransform.safeRGBColorSpace(for: image.colorSpace)
+        return ciContext.createCGImage(
+            ci.cropped(to: extent), from: extent, format: .RGBA8, colorSpace: outColorSpace
+        ) ?? image
     }
 }

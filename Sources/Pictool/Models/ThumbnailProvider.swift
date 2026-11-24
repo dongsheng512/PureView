@@ -16,23 +16,45 @@ final class ThumbnailProvider: @unchecked Sendable {
         q.qualityOfService = .utility
         return q
     }()
+    private final class InFlightEntry {
+        let token = UUID()
+        var waiters: [(NSImage?) -> Void] = []
+        var qlRequest: QLThumbnailGenerator.Request?
+        var fallbackOp: BlockOperation?
+    }
+
     private let lock = NSLock()
-    private var inFlight: [NSURL: [(NSImage?) -> Void]] = [:]
-    private var activeQLRequests: [NSURL: QLThumbnailGenerator.Request] = [:]
+    private var inFlight: [NSURL: InFlightEntry] = [:]
 
     init() {
         cache.countLimit = 900
         cache.totalCostLimit = 80 * 1024 * 1024
     }
 
-    func cachedThumbnail(for url: URL) -> NSImage? {
-        cache.object(forKey: url as NSURL)
+    private func cacheKey(for url: URL) -> NSURL {
+        url.standardizedFileURL as NSURL
     }
 
-    /// 源文件被覆盖写回后移除旧缓存,避免网格继续命中修改前的缩略图。
+    func cachedThumbnail(for url: URL) -> NSImage? {
+        cache.object(forKey: cacheKey(for: url))
+    }
+
+    /// 源文件被覆盖写回后移除旧缓存并取消在飞请求,避免旧解码完成后重新污染缓存。
     func invalidate(url: URL) {
-        cache.removeObject(forKey: url as NSURL)
-        cache.removeObject(forKey: url.standardizedFileURL as NSURL)
+        let stdKey = cacheKey(for: url)
+        let rawKey = url as NSURL
+        cache.removeObject(forKey: stdKey)
+        cache.removeObject(forKey: rawKey)
+        lock.lock()
+        let entry = inFlight.removeValue(forKey: stdKey)
+        lock.unlock()
+        if let entry {
+            if let req = entry.qlRequest {
+                QLThumbnailGenerator.shared.cancel(req)
+            }
+            entry.fallbackOp?.cancel()
+            for waiter in entry.waiters { waiter(nil) }
+        }
     }
 
     func thumbnail(for url: URL, maxPixel: CGFloat = 180, isVisible: Bool = false, completion: @escaping @MainActor (NSImage?) -> Void) {
@@ -40,17 +62,7 @@ final class ThumbnailProvider: @unchecked Sendable {
             Task { @MainActor in completion(hit) }
             return
         }
-        let key = url as NSURL
-        lock.lock()
-        inFlight[key, default: []].append { image in
-            Task { @MainActor in completion(image) }
-        }
-        let needsStart = (inFlight[key]?.count ?? 0) == 1
-        lock.unlock()
-        guard needsStart else { return }
-
-        // 优先走 macOS 原生 QuickLookThumbnailing:
-        // 直接复用系统级缩略图缓存(Finder 看过的目录毫秒级秒出),原生支持 RAW/PSD/HEIC/AVIF 等格式。
+        let key = cacheKey(for: url)
         let scale: CGFloat = 2.0
         let pointSide = max(32, maxPixel / scale)
         let request = QLThumbnailGenerator.Request(
@@ -59,36 +71,74 @@ final class ThumbnailProvider: @unchecked Sendable {
             scale: scale,
             representationTypes: .thumbnail
         )
+
+        // 单次加锁同时登记 waiters 与 active QLRequest，消除 cancelAll 锁间隙竞态
         lock.lock()
-        activeQLRequests[key] = request
+        if let existing = inFlight[key] {
+            existing.waiters.append { image in
+                Task { @MainActor in completion(image) }
+            }
+            lock.unlock()
+            return
+        }
+        let entry = InFlightEntry()
+        entry.waiters.append { image in
+            Task { @MainActor in completion(image) }
+        }
+        entry.qlRequest = request
+        inFlight[key] = entry
+        let token = entry.token
         lock.unlock()
 
+        // 优先走 macOS 原生 QuickLookThumbnailing:
+        // 直接复用系统级缩略图缓存(Finder 看过的目录毫秒级秒出),原生支持 RAW/PSD/HEIC/AVIF 等格式。
         QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self] rep, _ in
             guard let self else { return }
             self.lock.lock()
-            let stillTracked = self.activeQLRequests.removeValue(forKey: key) != nil
+            let stillActive = self.inFlight[key]?.token == token
+            if stillActive {
+                self.inFlight[key]?.qlRequest = nil
+            }
             self.lock.unlock()
-            guard stillTracked else { return }
+            guard stillActive else { return }
 
             if let rep {
                 let cg = rep.cgImage
                 let image = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-                self.finishRequest(key: key, image: image)
+                self.finishRequest(key: key, token: token, image: image)
                 return
             }
             // 系统 QuickLook 无法生成时(如临时目录/特殊截断文件)无缝回退 ImageIO 降采样解码
-            let op = BlockOperation { [weak self] in
-                guard let self else { return }
+            let op = BlockOperation()
+            op.addExecutionBlock { [weak self, weak op] in
+                guard let self, let op, !op.isCancelled else { return }
                 let image = Self.generate(url: url, maxPixel: maxPixel)
-                self.finishRequest(key: key, image: image)
+                guard !op.isCancelled else { return }
+                self.finishRequest(key: key, token: token, image: image)
             }
             op.queuePriority = isVisible ? .high : .normal
             op.qualityOfService = isVisible ? .userInitiated : .utility
+
+            self.lock.lock()
+            let canEnqueue = self.inFlight[key]?.token == token
+            if canEnqueue {
+                self.inFlight[key]?.fallbackOp = op
+            }
+            self.lock.unlock()
+            guard canEnqueue else { return }
             self.fallbackQueue.addOperation(op)
         }
     }
 
-    private func finishRequest(key: NSURL, image: NSImage?) {
+    private func finishRequest(key: NSURL, token: UUID, image: NSImage?) {
+        lock.lock()
+        guard let entry = inFlight[key], entry.token == token else {
+            lock.unlock()
+            return
+        }
+        inFlight.removeValue(forKey: key)
+        lock.unlock()
+
         if let image {
             // 精确 cost:用 CG 位图像素,避免 NSImage.size 为 points 时低估 4x
             let cost: Int
@@ -99,10 +149,7 @@ final class ThumbnailProvider: @unchecked Sendable {
             }
             cache.setObject(image, forKey: key, cost: max(cost, 1))
         }
-        lock.lock()
-        let waiters = inFlight.removeValue(forKey: key) ?? []
-        lock.unlock()
-        for waiter in waiters { waiter(image) }
+        for waiter in entry.waiters { waiter(image) }
     }
 
     func asyncThumbnail(for url: URL, maxPixel: CGFloat = 180, isVisible: Bool = false) async -> NSImage? {
@@ -151,16 +198,17 @@ final class ThumbnailProvider: @unchecked Sendable {
     func cancelAll() {
         fallbackQueue.cancelAllOperations()
         lock.lock()
-        let qlRequests = activeQLRequests.values
-        activeQLRequests.removeAll()
-        let abandoned = inFlight
+        let abandoned = Array(inFlight.values)
         inFlight.removeAll()
         lock.unlock()
-        for req in qlRequests {
-            QLThumbnailGenerator.shared.cancel(req)
+        for entry in abandoned {
+            if let req = entry.qlRequest {
+                QLThumbnailGenerator.shared.cancel(req)
+            }
+            entry.fallbackOp?.cancel()
+            // 必须把等待者唤醒。withCheckedContinuation 不响应取消,直接丢弃回调数组
+            // 会让每个等待方的 Task 永久挂在 continuation 上——切一次文件夹泄漏一批。
+            for waiter in entry.waiters { waiter(nil) }
         }
-        // 必须把等待者唤醒。withCheckedContinuation 不响应取消,直接丢弃回调数组
-        // 会让每个等待方的 Task 永久挂在 continuation 上——切一次文件夹泄漏一批。
-        for waiters in abandoned.values { for waiter in waiters { waiter(nil) } }
     }
 }

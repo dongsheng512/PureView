@@ -625,11 +625,14 @@ final class FolderStore {
         // 全量扫盘(目录枚举 + 并行类型判定)不能在主线程做——双击单图/拖入同目录图
         // 都会走到这里,大文件夹会让 UI 卡住;扫描在后台完成后回主线程执行分支。
         if sameFolder {
+            folderScanGeneration += 1
+            let scanGen = folderScanGeneration
             let pref = sortPreference
             Task { @MainActor in
                 let allImages = await Task.detached(priority: .userInitiated) {
                     ImageDiscovery.images(in: firstFolder, sortedBy: pref)
                 }.value
+                guard self.folderScanGeneration == scanGen else { return }
                 self.applySameFolderReveal(unique: unique, firstFolder: firstFolder, allImages: allImages)
             }
             return
@@ -637,8 +640,10 @@ final class FolderStore {
         // 非同目录多选：作为临时虚拟相册（不关联文件夹，仅展示所选）
         if unique.count > 1 && !sameFolder {
             // 仍需一个根用于侧栏展示，选首图所在目录为关联目录但不自动加载
+            stopFolderWatch()
             let node = ensureRoot(firstFolder)
             selectedFolderID = node.id
+            listedFolder = nil
             isSingleImageMode = true
             singleImageSourceFolder = nil
             ThumbnailProvider.shared.cancelAll()
@@ -673,8 +678,11 @@ final class FolderStore {
                 // 已全量：退出单图模式并全量展示，直接跳转
                 isSingleImageMode = false
                 singleImageSourceFolder = nil
+                filterText = ""
                 let node = ensureRoot(firstFolder)
                 selectedFolderID = node.id
+                listedFolder = standardized(firstFolder)
+                startFolderWatch(firstFolder)
                 ThumbnailProvider.shared.cancelAll()
                 DisplayImageCache.shared.cancelAll()
                 images = filteredAll
@@ -733,6 +741,7 @@ final class FolderStore {
 
         // 情况3：同目录但尚未全量，且本次非增量单图模式 -> 首次进入单图模式
         if filteredAll.count > unique.count {
+            stopFolderWatch()
             let node = ensureRoot(firstFolder)
             selectedFolderID = node.id
             listedFolder = standardized(firstFolder)
@@ -856,7 +865,7 @@ final class FolderStore {
         guard let idx = ImageNavigation.nextIndex(
             current: current, count: list.count, delta: delta, wrap: wrapNavigation
         ), idx != current else {
-            if isSlideshowActive { isSlideshowPaused = true }
+            if isSlideshowActive { pauseSlideshow() }
             return
         }
         lastStepDirection = delta > 0 ? 1 : (delta < 0 ? -1 : 0)
@@ -891,10 +900,18 @@ final class FolderStore {
         let gen = sortGeneration
         let pref = sortPreference
 
-        func finish(_ files: [ImageFile]) {
+        func finish(_ files: [ImageFile], preferredSelection: URL?) {
             images = files
-            if let remembered, images.contains(where: { standardized($0.id) == standardized(remembered) }) {
-                setSelectedImage(remembered)
+            if images.isEmpty {
+                selectedImageID = nil
+                if let folder = selectedFolder?.url {
+                    selectionMemory.removeValue(forKey: standardized(folder))
+                }
+                return
+            }
+            if let target = preferredSelection,
+               let matched = images.first(where: { standardized($0.id) == standardized(target) }) {
+                setSelectedImage(matched.id)
             } else if selectedImageID == nil || !images.contains(where: { $0.id == selectedImageID }) {
                 if let first = images.first?.id { setSelectedImage(first) }
             }
@@ -906,18 +923,19 @@ final class FolderStore {
 
         if pref.key == .captured {
             let namePref = ImageSortPreference(key: .name, direction: pref.direction)
-            finish(ImageDiscovery.sorted(urls, by: namePref).map { ImageFile(id: $0) })
+            finish(ImageDiscovery.sorted(urls, by: namePref).map { ImageFile(id: $0) }, preferredSelection: remembered)
             Task { [weak self] in
                 let sorted = await Task.detached(priority: .utility) {
                     ImageDiscovery.sorted(urls, by: pref)
                 }.value
                 await MainActor.run {
                     guard let self, self.sortGeneration == gen else { return }
-                    finish(sorted.map { ImageFile(id: $0) })
+                    // 使用最新的选中项，避免异步 EXIF 排序完成时把用户刚切的新图弹回旧图
+                    finish(sorted.map { ImageFile(id: $0) }, preferredSelection: self.selectedImageID ?? remembered)
                 }
             }
         } else {
-            finish(ImageDiscovery.sorted(urls, by: pref).map { ImageFile(id: $0) })
+            finish(ImageDiscovery.sorted(urls, by: pref).map { ImageFile(id: $0) }, preferredSelection: remembered)
         }
     }
 
@@ -1006,8 +1024,12 @@ final class FolderStore {
         if roots.isEmpty {
             sidebarVisible = false
         }
-        guard selectedFolderID == id else { return }
+        // 移除根目录时，若当前选中的是该根或其任意子目录（已在树中找不到），一并清理状态与监听
+        guard selectedFolderID == id || (selectedFolderID != nil && node(id: selectedFolderID) == nil) else { return }
         selectedFolderID = nil
+        listedFolder = nil
+        isSingleImageMode = false
+        singleImageSourceFolder = nil
         images = []
         selectedImageID = nil
         if let first = roots.first {
@@ -1083,7 +1105,7 @@ final class FolderStore {
         guard !isEditing else { return }
         isEditing = true
         isModalPresented = true
-        if isSlideshowActive { isSlideshowPaused = true }
+        if isSlideshowActive { pauseSlideshow() }
     }
 
     func endEditing() {
@@ -1161,6 +1183,9 @@ final class FolderStore {
         removeFromImages(id)
     }
 
+    /// 图片移入废纸篓后的回调（供外部清理 AnnotationStore 脏编辑会话）
+    var onImageDeleted: ((URL) -> Void)?
+
     /// 删除图片:移到废纸篓(可从 Finder 恢复);失败时弹窗说明并保留在列表
     func deleteImage(_ id: ImageFile.ID) {
         guard images.contains(where: { $0.id == id }) else { return }
@@ -1181,6 +1206,7 @@ final class FolderStore {
             alert.runModal()
             return
         }
+        onImageDeleted?(id)
         if let folder = selectedFolder?.url {
             let key = standardized(folder)
             if let count = folderImageCountCache[key] {
@@ -1190,16 +1216,30 @@ final class FolderStore {
         removeFromImages(id)
     }
 
-    /// 从浏览列表移除一张图;若被移除的是当前图,选中同位置的后继项
+    /// 从浏览列表移除一张图;若被移除的是当前图,选中同位置的后继项（过滤态优先在可见项中选后继）
     private func removeFromImages(_ id: ImageFile.ID) {
         guard let index = images.firstIndex(where: { $0.id == id }) else { return }
+        // 递增 sortGeneration 防止在飞的异步 EXIF 排序把已删/已隐藏图片复活写回
+        sortGeneration += 1
         let wasSelected = selectedImageID == id
+        let visibleBefore = isFiltering ? visibleImages : []
+        let visibleIdxBefore = isFiltering ? visibleBefore.firstIndex(where: { $0.id == id }) : nil
         images.remove(at: index)
         guard wasSelected else { return }
         if images.isEmpty {
             selectedImageID = nil
             // 编辑中删掉最后一张图:必须退出编辑态,否则 isModalPresented 卡死全部门禁
             if isEditing { endEditing() }
+        } else if isFiltering {
+            let remainingVisible = visibleImages
+            if let vIdx = visibleIdxBefore, !remainingVisible.isEmpty {
+                selectImage(remainingVisible[min(vIdx, remainingVisible.count - 1)].id)
+            } else if let firstVisible = remainingVisible.first {
+                selectImage(firstVisible.id)
+            } else {
+                selectedImageID = nil
+                if isEditing { endEditing() }
+            }
         } else {
             selectImage(images[min(index, images.count - 1)].id)
         }

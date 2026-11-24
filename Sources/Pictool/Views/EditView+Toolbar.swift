@@ -902,8 +902,8 @@ extension EditView {
                             onInteractionStart: beginUndoGroup,
                             overlay: effectiveOverlay,
                             watermark: effectiveWatermark,
-                            // 尺寸读数搬到画布:它本质是「画布上的信息」,贴在选框角实时看得见
-                            outputSize: transformedPixelSize.width > 0 ? pixelRect.size : .zero,
+                            // 尺寸读数搬到画布:它本质是「画布上的信息」,贴在选框角实时看得见（显示原图真实裁切像素而非 1500px 预览）
+                            outputSize: transformedPixelSize.width > 0 ? fullResCropPixelSize : .zero,
                             contextMenuProvider: { _ in cropContextMenu() },
                             annotationHitTest: { point in
                                 hitTest(at: point, kinds: [.text, .step, .brush, .mosaic, .shape])
@@ -1065,84 +1065,99 @@ extension EditView {
         store.editTool = t
     }
 
-    /// ⌘Z/⇧⌘Z/⌫/Esc/S/[ ]/⌘C/⌘V。草稿聚焦时让位给文本编辑。
+    /// ⌘Z/⇧⌘Z/⌫/Esc/S/[ ]/⌘C/⌘V。草稿或弹层输入聚焦时让位给文本编辑。
     var hiddenShortcuts: some View {
-        Group {
-            Button { undo() } label: { EmptyView() }
-                .keyboardShortcut("z", modifiers: .command)
-                .disabled(draftFocused)
-            Button { redo() } label: { EmptyView() }
-                .keyboardShortcut("z", modifiers: [.command, .shift])
-                .disabled(draftFocused)
-            Button { deleteSelected() } label: { EmptyView() }
-                .keyboardShortcut(.delete, modifiers: [])
-                .disabled(draftFocused)
+        let suppressForPopover = editingCustomRatio
+            || showWatermarkSettings
+            || showExportPopover
+            || showCropPopover
+            || showAdjustPopover
+        return Group {
             Button { handleEscape() } label: { EmptyView() }
                 .keyboardShortcut(.cancelAction)
-            Button { switchTool(.text) } label: { EmptyView() }
-                .keyboardShortcut("t", modifiers: [])
-                .disabled(draftFocused)
-            Button { switchTool(.step) } label: { EmptyView() }
-                .keyboardShortcut("n", modifiers: [])
-                .disabled(draftFocused)
-            Button { switchTool(.brush) } label: { EmptyView() }
-                .keyboardShortcut("b", modifiers: [])
-                .disabled(draftFocused)
-            Button { switchTool(.mosaic) } label: { EmptyView() }
-                .keyboardShortcut("m", modifiers: [])
-                .disabled(draftFocused)
-            Button { switchTool(.crop) } label: { EmptyView() }
-                .keyboardShortcut("c", modifiers: [])
-                .disabled(draftFocused)
-            Button { switchTool(.eraser) } label: { EmptyView() }
-                .keyboardShortcut("e", modifiers: [])
-                .disabled(draftFocused)
-            Button { switchTool(.shape) } label: { EmptyView() }
-                .keyboardShortcut("s", modifiers: [])
-                .disabled(draftFocused)
-            Button { stepSizeLevel(-1) } label: { EmptyView() }
-                .keyboardShortcut("[", modifiers: [])
-                .disabled(draftFocused)
-            Button { stepSizeLevel(1) } label: { EmptyView() }
-                .keyboardShortcut("]", modifiers: [])
-                .disabled(draftFocused)
-            Button { copySelectedAnnotation() } label: { EmptyView() }
-                .keyboardShortcut("c", modifiers: .command)
-                .disabled(draftFocused || selectedID == nil)
-            Button { pasteAnnotation() } label: { EmptyView() }
-                .keyboardShortcut("v", modifiers: .command)
-                .disabled(draftFocused || annotationStore.clipboard == nil)
-            // ⌘⏎ 直达导出选项面板(融合后的菜单按钮不再有主操作区)
-            Button { showExportPopover = true } label: { EmptyView() }
-                .keyboardShortcut(.defaultAction)
-                .disabled(draftFocused || exporting || displayPreview == nil || previewFailed)
-            Button { resetCanvasViewport() } label: { EmptyView() }
-                .keyboardShortcut("0", modifiers: .command)
-                .disabled(draftFocused)
-            Button { stepCanvasZoom(1.25) } label: { EmptyView() }
-                .keyboardShortcut("=", modifiers: .command)
-                .disabled(draftFocused)
-            Button { stepCanvasZoom(1 / 1.25) } label: { EmptyView() }
-                .keyboardShortcut("-", modifiers: .command)
-                .disabled(draftFocused)
-            Button { nudge(dx: -1, dy: 0) } label: { EmptyView() }
-                .keyboardShortcut(.leftArrow, modifiers: [])
-            Button { nudge(dx: 1, dy: 0) } label: { EmptyView() }
-                .keyboardShortcut(.rightArrow, modifiers: [])
-            Button { nudge(dx: 0, dy: -1) } label: { EmptyView() }
-                .keyboardShortcut(.upArrow, modifiers: [])
-            Button { nudge(dx: 0, dy: 1) } label: { EmptyView() }
-                .keyboardShortcut(.downArrow, modifiers: [])
-            Button { nudge(dx: -4, dy: 0) } label: { EmptyView() }
-                .keyboardShortcut(.leftArrow, modifiers: .shift)
-            Button { nudge(dx: 4, dy: 0) } label: { EmptyView() }
-                .keyboardShortcut(.rightArrow, modifiers: .shift)
-            Button { nudge(dx: 0, dy: -4) } label: { EmptyView() }
-                .keyboardShortcut(.upArrow, modifiers: .shift)
-            Button { nudge(dx: 0, dy: 4) } label: { EmptyView() }
-                .keyboardShortcut(.downArrow, modifiers: .shift)
+            Group {
+                Button { undo() } label: { EmptyView() }
+                    .keyboardShortcut("z", modifiers: .command)
+                    .disabled(draftFocused)
+                Button { redo() } label: { EmptyView() }
+                    .keyboardShortcut("z", modifiers: [.command, .shift])
+                    .disabled(draftFocused)
+                Button { deleteSelected() } label: { EmptyView() }
+                    .keyboardShortcut(.delete, modifiers: [])
+                    .disabled(draftFocused)
+                Button { switchTool(.text) } label: { EmptyView() }
+                    .keyboardShortcut("t", modifiers: [])
+                    .disabled(draftFocused)
+                Button { switchTool(.step) } label: { EmptyView() }
+                    .keyboardShortcut("n", modifiers: [])
+                    .disabled(draftFocused)
+                Button { switchTool(.brush) } label: { EmptyView() }
+                    .keyboardShortcut("b", modifiers: [])
+                    .disabled(draftFocused)
+                Button { switchTool(.mosaic) } label: { EmptyView() }
+                    .keyboardShortcut("m", modifiers: [])
+                    .disabled(draftFocused)
+                Button { switchTool(.crop) } label: { EmptyView() }
+                    .keyboardShortcut("c", modifiers: [])
+                    .disabled(draftFocused)
+                Button { switchTool(.eraser) } label: { EmptyView() }
+                    .keyboardShortcut("e", modifiers: [])
+                    .disabled(draftFocused)
+                Button { switchTool(.shape) } label: { EmptyView() }
+                    .keyboardShortcut("s", modifiers: [])
+                    .disabled(draftFocused)
+                Button { stepSizeLevel(-1) } label: { EmptyView() }
+                    .keyboardShortcut("[", modifiers: [])
+                    .disabled(draftFocused)
+                Button { stepSizeLevel(1) } label: { EmptyView() }
+                    .keyboardShortcut("]", modifiers: [])
+                    .disabled(draftFocused)
+                Button { copySelectedAnnotation() } label: { EmptyView() }
+                    .keyboardShortcut("c", modifiers: .command)
+                    .disabled(draftFocused || selectedID == nil)
+                Button { pasteAnnotation() } label: { EmptyView() }
+                    .keyboardShortcut("v", modifiers: .command)
+                    .disabled(draftFocused || annotationStore.clipboard == nil)
+                // ⌘⏎ 直达导出选项面板(融合后的菜单按钮不再有主操作区)
+                Button { showExportPopover = true } label: { EmptyView() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(draftFocused || exporting || displayPreview == nil || previewFailed)
+                Button { resetCanvasViewport() } label: { EmptyView() }
+                    .keyboardShortcut("0", modifiers: .command)
+                    .disabled(draftFocused)
+                Button { stepCanvasZoom(1.25) } label: { EmptyView() }
+                    .keyboardShortcut("=", modifiers: .command)
+                    .disabled(draftFocused)
+                Button { stepCanvasZoom(1 / 1.25) } label: { EmptyView() }
+                    .keyboardShortcut("-", modifiers: .command)
+                    .disabled(draftFocused)
+                Button { nudge(dx: -1, dy: 0) } label: { EmptyView() }
+                    .keyboardShortcut(.leftArrow, modifiers: [])
+                    .disabled(draftFocused)
+                Button { nudge(dx: 1, dy: 0) } label: { EmptyView() }
+                    .keyboardShortcut(.rightArrow, modifiers: [])
+                    .disabled(draftFocused)
+                Button { nudge(dx: 0, dy: -1) } label: { EmptyView() }
+                    .keyboardShortcut(.upArrow, modifiers: [])
+                    .disabled(draftFocused)
+                Button { nudge(dx: 0, dy: 1) } label: { EmptyView() }
+                    .keyboardShortcut(.downArrow, modifiers: [])
+                    .disabled(draftFocused)
+                Button { nudge(dx: -4, dy: 0) } label: { EmptyView() }
+                    .keyboardShortcut(.leftArrow, modifiers: .shift)
+                    .disabled(draftFocused)
+                Button { nudge(dx: 4, dy: 0) } label: { EmptyView() }
+                    .keyboardShortcut(.rightArrow, modifiers: .shift)
+                    .disabled(draftFocused)
+                Button { nudge(dx: 0, dy: -4) } label: { EmptyView() }
+                    .keyboardShortcut(.upArrow, modifiers: .shift)
+                    .disabled(draftFocused)
+                Button { nudge(dx: 0, dy: 4) } label: { EmptyView() }
+                    .keyboardShortcut(.downArrow, modifiers: .shift)
+                    .disabled(draftFocused)
+            }
+            .disabled(suppressForPopover)
         }
-        .disabled(editingCustomRatio)
         .opacity(0)
         .accessibilityHidden(true)
     }

@@ -57,7 +57,13 @@ enum MetadataService {
               let day = digits(8, 2),
               let hour = digits(11, 2),
               let minute = digits(14, 2),
-              let second = digits(17, 2) else { return nil }
+              let second = digits(17, 2),
+              (1900...9999).contains(year),
+              (1...12).contains(month),
+              (1...31).contains(day),
+              (0...23).contains(hour),
+              (0...59).contains(minute),
+              (0...59).contains(second) else { return nil }
         var comps = DateComponents()
         comps.year = year
         comps.month = month
@@ -170,9 +176,9 @@ enum MetadataService {
         if frameCount > 1 {
             imgRows.append(InfoRow(label: "帧数", value: "\(frameCount)"))
         }
-        if let dpiW = props[kCGImagePropertyDPIWidth] as? Int, dpiW > 0 {
-            let dpiH = props[kCGImagePropertyDPIHeight] as? Int ?? dpiW
-            imgRows.append(InfoRow(label: "DPI", value: "\(dpiW) × \(dpiH)"))
+        if let dpiW = (props[kCGImagePropertyDPIWidth] as? NSNumber)?.doubleValue, dpiW > 0 {
+            let dpiH = (props[kCGImagePropertyDPIHeight] as? NSNumber)?.doubleValue ?? dpiW
+            imgRows.append(InfoRow(label: "DPI", value: "\(Int(dpiW.rounded())) × \(Int(dpiH.rounded()))"))
         }
         if let cm = props[kCGImagePropertyColorModel] as? String {
             imgRows.append(InfoRow(label: "色彩模式", value: colorModelName(cm)))
@@ -198,7 +204,7 @@ enum MetadataService {
         add("制造商", (tiff?[kCGImagePropertyTIFFMake] as? String))
         add("型号", (tiff?[kCGImagePropertyTIFFModel] as? String))
         add("镜头", (exif?[kCGImagePropertyExifLensModel] as? String))
-        if let t = exif?[kCGImagePropertyExifExposureTime] as? Double {
+        if let t = exif?[kCGImagePropertyExifExposureTime] as? Double, t > 0 {
             add("快门", t < 1 ? String(format: "1/%.0f 秒", 1 / t) : String(format: "%.1f 秒", t))
         }
         if let f = exif?[kCGImagePropertyExifFNumber] as? Double {
@@ -231,8 +237,8 @@ enum MetadataService {
            let lon = gps[kCGImagePropertyGPSLongitude] as? Double {
             let latRef = gps[kCGImagePropertyGPSLatitudeRef] as? String ?? "N"
             let lonRef = gps[kCGImagePropertyGPSLongitudeRef] as? String ?? "E"
-            let signedLat = latRef == "S" ? -lat : lat
-            let signedLon = lonRef == "W" ? -lon : lon
+            let signedLat = latRef == "S" ? -abs(lat) : abs(lat)
+            let signedLon = lonRef == "W" ? -abs(lon) : abs(lon)
             coordinate = ImageCoordinate(latitude: signedLat, longitude: signedLon)
             sections.append(InfoSection(title: "GPS", rows: [
                 InfoRow(label: "纬度", value: String(format: "%.6f°", signedLat)),

@@ -347,6 +347,24 @@ enum CropTransform {
                    (width * s + height * c) / height)
     }
 
+    /// 在当前几何状态 `(quarterTurns, flipH, flipV)` 上叠加一次 90° 旋转（遵循二面体群 D4 规则）。
+    /// 因为 `apply` 固定按「先四分旋转 → 后翻转」执行：
+    /// - 无翻转或双翻转（等价于 180°，与旋转可交换）：直接顺/逆时针叠加 `quarterTurns`；
+    /// - 单翻转（水平或垂直，反射变换）：`R(±1) ∘ F = F ∘ R(∓1)`，需反向叠加 `quarterTurns`。
+    static func quarterTurnsAfterRotation(_ quarterTurns: Int, flipH: Bool, flipV: Bool,
+                                          clockwise: Bool) -> Int {
+        let delta = clockwise ? 1 : -1
+        return quarterTurns + (flipH != flipV ? -delta : delta)
+    }
+
+    /// CoreGraphics 32-bit RGBA/BGRA 位图上下文仅支持 RGB 色彩空间；
+    /// 灰度、CMYK、索引色等非 RGB 图像透传源色彩空间会导致 `CGContext(...)` 返回 nil，
+    /// 必须回退到 sRGB。
+    static func safeRGBColorSpace(for colorSpace: CGColorSpace?) -> CGColorSpace {
+        if let cs = colorSpace, cs.model == .rgb { return cs }
+        return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    }
+
     /// 依次应用四分旋转(顺时针为正)→ 翻转 → 拉直。各步独立成图,最多三次绘制,
     /// 导出全尺寸时也在毫秒级,不值得为省两次拷贝写成单一仿射。
     static func apply(to image: CGImage, quarterTurns: Int, flipH: Bool, flipV: Bool,
@@ -371,7 +389,8 @@ enum CropTransform {
         let k = CGFloat(longestSide) / CGFloat(longest)
         let outW = max(1, Int((CGFloat(image.width) * k).rounded()))
         let outH = max(1, Int((CGFloat(image.height) * k).rounded()))
-        guard let ctx = makeContext(width: outW, height: outH, colorSpace: image.colorSpace ?? CGColorSpaceCreateDeviceRGB()) else {
+        guard let ctx = makeContext(width: outW, height: outH,
+                                    colorSpace: safeRGBColorSpace(for: image.colorSpace)) else {
             return image
         }
         ctx.interpolationQuality = .high
@@ -383,20 +402,20 @@ enum CropTransform {
 
     private static func makeContext(width: Int, height: Int, colorSpace: CGColorSpace) -> CGContext? {
         CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
-                  space: colorSpace,
+                  space: safeRGBColorSpace(for: colorSpace),
                   bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
     }
 
-    /// turns = 顺时针 90° 的次数。方向有像素级单测锁死(左上红块转向验证)。
+    /// turns = 顺时针 90° 的次数。CG 坐标系原点在左下、y 轴向上，顺时针为负角 (-.pi/2)。
     private static func rotateQuarter(_ image: CGImage, _ turns: Int) -> CGImage? {
         let w = image.width, h = image.height
         let out = transformedSize(width: w, height: h, quarterTurns: turns)
         guard let ctx = makeContext(width: Int(out.width), height: Int(out.height),
-                                    colorSpace: image.colorSpace ?? CGColorSpaceCreateDeviceRGB()) else { return nil }
+                                    colorSpace: safeRGBColorSpace(for: image.colorSpace)) else { return nil }
         switch turns {
-        case 1:  ctx.translateBy(x: out.width, y: 0); ctx.rotate(by: .pi / 2)
+        case 1:  ctx.translateBy(x: 0, y: out.height); ctx.rotate(by: -.pi / 2)
         case 2:  ctx.translateBy(x: out.width, y: out.height); ctx.rotate(by: .pi)
-        case 3:  ctx.translateBy(x: 0, y: out.height); ctx.rotate(by: -.pi / 2)
+        case 3:  ctx.translateBy(x: out.width, y: 0); ctx.rotate(by: .pi / 2)
         default: break
         }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
@@ -406,7 +425,7 @@ enum CropTransform {
     private static func flipped(_ image: CGImage, horizontal: Bool, vertical: Bool) -> CGImage? {
         let w = image.width, h = image.height
         guard let ctx = makeContext(width: w, height: h,
-                                    colorSpace: image.colorSpace ?? CGColorSpaceCreateDeviceRGB()) else { return nil }
+                                    colorSpace: safeRGBColorSpace(for: image.colorSpace)) else { return nil }
         ctx.translateBy(x: horizontal ? CGFloat(w) : 0, y: vertical ? CGFloat(h) : 0)
         ctx.scaleBy(x: horizontal ? -1 : 1, y: vertical ? -1 : 1)
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
@@ -414,14 +433,14 @@ enum CropTransform {
     }
 
     /// 拉直:围绕中心旋转并按 coverScale 放大,输出与输入同尺寸(空角被裁掉)。
-    /// 正角度 = 显示上顺时针(CG 上下文 y 轴向上,渲染时上下翻转,旋转方向随之反转)。
+    /// 正角度 = 显示上顺时针（CG 坐标系 y 轴向上，顺时针为负弧度）。
     private static func straightened(_ image: CGImage, degrees: Double) -> CGImage? {
         let w = image.width, h = image.height
         let scale = coverScale(degrees: degrees, width: CGFloat(w), height: CGFloat(h))
         guard scale > 1, let ctx = makeContext(width: w, height: h,
-                                               colorSpace: image.colorSpace ?? CGColorSpaceCreateDeviceRGB()) else { return nil }
+                                               colorSpace: safeRGBColorSpace(for: image.colorSpace)) else { return nil }
         ctx.translateBy(x: CGFloat(w) / 2, y: CGFloat(h) / 2)
-        ctx.rotate(by: CGFloat(degrees * .pi / 180))
+        ctx.rotate(by: CGFloat(-degrees * .pi / 180))
         ctx.scaleBy(x: scale, y: scale)
         ctx.draw(image, in: CGRect(x: -CGFloat(w) / 2, y: -CGFloat(h) / 2,
                                    width: CGFloat(w), height: CGFloat(h)))
@@ -477,7 +496,7 @@ enum CropService {
             let size = CGSize(width: canvas.width, height: canvas.height)
             if let ctx = CGContext(
                 data: nil, width: canvas.width, height: canvas.height, bitsPerComponent: 8, bytesPerRow: 0,
-                space: canvas.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
+                space: CropTransform.safeRGBColorSpace(for: canvas.colorSpace),
                 bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
             ) {
                 ctx.draw(canvas, in: CGRect(origin: .zero, size: size))
@@ -501,7 +520,7 @@ enum CropService {
         let size = CGSize(width: output.width, height: output.height)
         guard let ctx = CGContext(
             data: nil, width: output.width, height: output.height, bitsPerComponent: 8,
-            bytesPerRow: 0, space: output.colorSpace ?? CGColorSpaceCreateDeviceRGB(),
+            bytesPerRow: 0, space: CropTransform.safeRGBColorSpace(for: output.colorSpace),
             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
         ) else { return output }
         ctx.draw(output, in: CGRect(origin: .zero, size: size))
@@ -542,7 +561,7 @@ enum CropService {
         if format.isLossy {
             properties[kCGImageDestinationLossyCompressionQuality] = quality
         }
-        // 携带原 EXIF / IPTC;隐私开关 stripMetadata 开启时全部剥离
+        // 携带原 EXIF / IPTC / TIFF（剔除旧方向）与 DPI;隐私开关 stripMetadata 开启时全部剥离
         if !stripMetadata,
            let source = CGImageSourceCreateWithURL(sourceURL as CFURL, nil),
            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] {
@@ -554,13 +573,45 @@ enum CropService {
                     properties[key] = value
                 }
             }
+            if var tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] {
+                tiff.removeValue(forKey: kCGImagePropertyTIFFOrientation)
+                properties[kCGImagePropertyTIFFDictionary] = tiff
+            }
+            if let dpiW = props[kCGImagePropertyDPIWidth] {
+                properties[kCGImagePropertyDPIWidth] = dpiW
+            }
+            if let dpiH = props[kCGImagePropertyDPIHeight] {
+                properties[kCGImagePropertyDPIHeight] = dpiH
+            }
             if includeGPS, let gps = props[kCGImagePropertyGPSDictionary] {
                 properties[kCGImagePropertyGPSDictionary] = gps
             }
         }
-        CGImageDestinationAddImage(dest, finalOutput, properties as CFDictionary)
+        // JPEG 不支持 Alpha：透明 PNG 转 JPEG 时先在白底上合成，避免透明区域被压成纯黑
+        let imageToEncode: CGImage = (format == .jpeg) ? flattenedOnWhiteIfHasAlpha(finalOutput) : finalOutput
+        CGImageDestinationAddImage(dest, imageToEncode, properties as CFDictionary)
         guard CGImageDestinationFinalize(dest) else { throw CropError.encodeFailed }
         return data as Data
+    }
+
+    private static func flattenedOnWhiteIfHasAlpha(_ image: CGImage) -> CGImage {
+        switch image.alphaInfo {
+        case .none, .noneSkipFirst, .noneSkipLast:
+            return image
+        default:
+            break
+        }
+        let w = image.width, h = image.height
+        guard w > 0, h > 0,
+              let ctx = CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                space: CropTransform.safeRGBColorSpace(for: image.colorSpace),
+                bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+              ) else { return image }
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage() ?? image
     }
 
     /// 基于当前预览图快速估算导出体积(字节)。目标尺寸不大于预览图时先按目标尺寸缩略再编码，

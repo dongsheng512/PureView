@@ -385,7 +385,10 @@ enum MarkupGeometry {
                 minY = min(minY, p.y); maxY = max(maxY, p.y)
             }
         }
-        guard maxX > minX, maxY > minY else { return nil }
+        let validSpan = (kind == .line || kind == .arrow)
+            ? (maxX > minX || maxY > minY)
+            : (maxX > minX && maxY > minY)
+        guard validSpan else { return nil }
         return CGRect(x: minX - pad, y: minY - pad,
                       width: maxX - minX + pad * 2, height: maxY - minY + pad * 2)
     }
