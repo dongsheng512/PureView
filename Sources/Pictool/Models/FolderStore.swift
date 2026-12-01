@@ -179,6 +179,124 @@ final class FolderStore {
     private(set) var cropRequestToken = 0
     private(set) var markupRequestToken = 0
     private(set) var editRequestToken = 0
+
+    // MARK: 多选状态（供多选打印 / 多选拼版）
+
+    /// 是否开启缩略图显式多选开关；开启后单击缩略图直接切换勾选状态。
+    var isMultiSelectMode = false
+    /// 多选集合。主焦点 `selectedImageID` 始终保留供画布预览。
+    private(set) var selectedImageIDs: Set<ImageFile.ID> = []
+    /// Shift 范围连选的锚点。
+    private(set) var selectionAnchorID: ImageFile.ID?
+
+    /// 当前可见且被多选的图片（按当前排序与过滤顺序排列）。
+    var orderedSelectedImages: [ImageFile] {
+        guard !selectedImageIDs.isEmpty else { return [] }
+        return visibleImages.filter { selectedImageIDs.contains($0.id) }
+    }
+
+    var hasMultiSelection: Bool { orderedSelectedImages.count > 1 }
+    var isMultiSelectActive: Bool { isMultiSelectMode || !selectedImageIDs.isEmpty }
+
+    /// 实际打印目标：多选 > 1 张时取多选列表，否则取当前单图。
+    var activePrintTargets: [ImageFile] {
+        let selected = orderedSelectedImages
+        if selected.count > 1 { return selected }
+        if selected.count == 1 { return selected }
+        return currentImage.map { [$0] } ?? []
+    }
+
+    /// 拼版打印候选集：多选 > 1 张时用已选图片，否则回退为从当前图起连续排列。
+    var contactSheetCandidateImages: [ImageFile] {
+        let selected = orderedSelectedImages
+        if selected.count > 1 { return selected }
+        return imagesFromCurrent
+    }
+
+    func toggleMultiSelectMode() {
+        if isMultiSelectMode {
+            clearMultiSelection()
+        } else {
+            isMultiSelectMode = true
+            if selectedImageIDs.isEmpty, let current = selectedImageID,
+               visibleImages.contains(where: { $0.id == current }) {
+                selectedImageIDs.insert(current)
+                selectionAnchorID = current
+            }
+        }
+    }
+
+    func toggleSelection(_ id: ImageFile.ID) {
+        guard visibleImages.contains(where: { $0.id == id }) else { return }
+        // 首次按 ⌘ 点另一张图时，顺带把当前主图并入集合（对齐 Finder / 照片 习惯）
+        if selectedImageIDs.isEmpty, !isMultiSelectMode,
+           let current = selectedImageID, current != id,
+           visibleImages.contains(where: { $0.id == current }) {
+            selectedImageIDs.insert(current)
+        }
+        if selectedImageIDs.contains(id) {
+            selectedImageIDs.remove(id)
+        } else {
+            selectedImageIDs.insert(id)
+        }
+        selectionAnchorID = id
+        selectImage(id)
+    }
+
+    func extendSelection(to id: ImageFile.ID) {
+        let list = visibleImages
+        guard let targetIdx = list.firstIndex(where: { $0.id == id }) else { return }
+        let anchorID = selectionAnchorID ?? selectedImageID ?? id
+        let anchorIdx = list.firstIndex(where: { $0.id == anchorID }) ?? targetIdx
+        let lower = min(anchorIdx, targetIdx)
+        let upper = max(anchorIdx, targetIdx)
+        for idx in lower...upper {
+            selectedImageIDs.insert(list[idx].id)
+        }
+        if selectionAnchorID == nil {
+            selectionAnchorID = list[anchorIdx].id
+        }
+        selectImage(id)
+    }
+
+    func selectAllVisibleImages() {
+        let list = visibleImages
+        guard !list.isEmpty else { return }
+        selectedImageIDs = Set(list.map(\.id))
+        if selectionAnchorID == nil {
+            selectionAnchorID = selectedImageID ?? list.first?.id
+        }
+    }
+
+    func clearMultiSelection() {
+        selectedImageIDs.removeAll()
+        selectionAnchorID = nil
+        isMultiSelectMode = false
+    }
+
+    /// 统一处理缩略图点击：Shift 范围连选 / Cmd 或多选模式切换勾选 / 普通点击单选。
+    func handleThumbnailClick(_ id: ImageFile.ID, modifiers: NSEvent.ModifierFlags) {
+        if modifiers.contains(.shift) {
+            extendSelection(to: id)
+        } else if modifiers.contains(.command) || isMultiSelectMode {
+            toggleSelection(id)
+        } else {
+            if !selectedImageIDs.isEmpty {
+                selectedImageIDs.removeAll()
+            }
+            selectionAnchorID = id
+            selectImage(id)
+        }
+    }
+
+    private func pruneMultiSelection() {
+        guard !selectedImageIDs.isEmpty else { return }
+        let visibleSet = Set(visibleImages.map(\.id))
+        selectedImageIDs.formIntersection(visibleSet)
+        if let anchor = selectionAnchorID, !visibleSet.contains(anchor) {
+            selectionAnchorID = nil
+        }
+    }
     /// 打开统一编辑 sheet 时停在哪一档工具(`C` 裁切 / `D` 文字);
     /// 编辑器顶栏切换时回写,供菜单 C/D 门禁与状态栏使用
     var editTool: EditTool = .text
@@ -546,6 +664,7 @@ final class FolderStore {
     func setFilter(_ text: String) {
         guard text != filterText else { return }
         filterText = text
+        pruneMultiSelection()
         let list = visibleImages
         guard let first = list.first else { return }
         if let id = selectedImageID, list.contains(where: { $0.id == id }) { return }
@@ -791,6 +910,7 @@ final class FolderStore {
         // 编辑中不清空,否则 currentImage 变 nil 会把 EditView 卸掉却留下 isEditing。
         if listedFolder != key {
             listedFolder = key
+            clearMultiSelection()
             if !isEditing {
                 images = []
                 selectedImageID = nil
@@ -902,6 +1022,7 @@ final class FolderStore {
 
         func finish(_ files: [ImageFile], preferredSelection: URL?) {
             images = files
+            pruneMultiSelection()
             if images.isEmpty {
                 selectedImageID = nil
                 if let folder = selectedFolder?.url {
@@ -1030,6 +1151,7 @@ final class FolderStore {
         listedFolder = nil
         isSingleImageMode = false
         singleImageSourceFolder = nil
+        clearMultiSelection()
         images = []
         selectedImageID = nil
         if let first = roots.first {
@@ -1221,6 +1343,8 @@ final class FolderStore {
         guard let index = images.firstIndex(where: { $0.id == id }) else { return }
         // 递增 sortGeneration 防止在飞的异步 EXIF 排序把已删/已隐藏图片复活写回
         sortGeneration += 1
+        selectedImageIDs.remove(id)
+        if selectionAnchorID == id { selectionAnchorID = nil }
         let wasSelected = selectedImageID == id
         let visibleBefore = isFiltering ? visibleImages : []
         let visibleIdxBefore = isFiltering ? visibleBefore.firstIndex(where: { $0.id == id }) : nil

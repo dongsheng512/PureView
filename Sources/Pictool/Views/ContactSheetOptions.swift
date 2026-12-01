@@ -77,8 +77,10 @@ struct ContactSheetOptions: Equatable, Sendable {
 struct ContactSheetOptionsForm: View {
 
     @Binding var options: ContactSheetOptions
-    /// 当前图起还剩几张可选,决定「张数」上限。
+    /// 当前候选集里有多少张可选,决定「张数」上限。
     let availableCount: Int
+    /// 是否来自多选图片（true 时提示「已选 N 张」）。
+    var isMultiSelection: Bool = false
     /// 版式指标(用于显示「几列 × 几行 · 共 N 页」)。
     let metrics: ContactSheetLayout.Metrics
     /// 正在解码/准备中,禁用按钮防止连点。
@@ -92,8 +94,18 @@ struct ContactSheetOptionsForm: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("拼版打印")
-                .font(.system(size: 13, weight: .semibold))
+            HStack(spacing: 6) {
+                Text("拼版打印")
+                    .font(.system(size: 13, weight: .semibold))
+                if isMultiSelection {
+                    Text("已选 \(availableCount) 张")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.accentColor.opacity(0.12)))
+                }
+            }
 
             VStack(spacing: 10) {
                 optionRow("张数") {

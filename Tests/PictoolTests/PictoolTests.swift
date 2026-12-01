@@ -3494,3 +3494,101 @@ final class AuditRegressionTests: XCTestCase {
         XCTAssertEqual(CropTransform.quarterTurnsAfterRotation(0, flipH: false, flipV: true, clockwise: false), 1)
     }
 }
+
+final class MultiSelectPrintTests: XCTestCase {
+
+    @MainActor
+    private func makeStoreWithFiles(_ names: [String]) async throws -> (FolderStore, [ImageFile], URL) {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("pictool-ms-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        for name in names {
+            let fileURL = dir.appendingPathComponent(name)
+            try Data().write(to: fileURL)
+        }
+        let store = FolderStore()
+        store.openFolder(dir)
+        for _ in 0..<40 where store.visibleImages.count < names.count {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(store.visibleImages.count, names.count)
+        return (store, store.visibleImages, dir)
+    }
+
+    @MainActor
+    func testCmdClickIncludesCurrentImageAndTogglesSelection() async throws {
+        let (store, files, dir) = try await makeStoreWithFiles(["a.jpg", "b.jpg", "c.jpg"])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // 当前选中 a.jpg，按 ⌘ 点 c.jpg -> 同时选中 a 和 c（按列表顺序）
+        store.handleThumbnailClick(files[2].id, modifiers: .command)
+        XCTAssertEqual(store.orderedSelectedImages.map(\.id), [files[0].id, files[2].id])
+        XCTAssertTrue(store.hasMultiSelection)
+        XCTAssertEqual(store.activePrintTargets.map(\.id), [files[0].id, files[2].id])
+        XCTAssertEqual(store.contactSheetCandidateImages.map(\.id), [files[0].id, files[2].id])
+
+        // 再次 ⌘ 点 a.jpg -> 取消 a，仅剩 c
+        store.handleThumbnailClick(files[0].id, modifiers: .command)
+        XCTAssertEqual(store.orderedSelectedImages.map(\.id), [files[2].id])
+        XCTAssertFalse(store.hasMultiSelection)
+    }
+
+    @MainActor
+    func testShiftClickSelectsContiguousRange() async throws {
+        let (store, files, dir) = try await makeStoreWithFiles(["1.jpg", "2.jpg", "3.jpg", "4.jpg"])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        store.handleThumbnailClick(files[1].id, modifiers: [])
+        store.handleThumbnailClick(files[3].id, modifiers: .shift)
+        XCTAssertEqual(store.orderedSelectedImages.map(\.id), [files[1].id, files[2].id, files[3].id])
+    }
+
+    @MainActor
+    func testMultiSelectModeToggleAndSelectAllAndFilterPruning() async throws {
+        let (store, files, dir) = try await makeStoreWithFiles(["cat_1.jpg", "dog_2.jpg", "cat_3.jpg"])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        store.toggleMultiSelectMode()
+        XCTAssertTrue(store.isMultiSelectMode)
+        XCTAssertEqual(store.orderedSelectedImages.map(\.id), [files[0].id])
+
+        // 多选模式下普通单击直接切换勾选
+        store.handleThumbnailClick(files[2].id, modifiers: [])
+        XCTAssertEqual(store.orderedSelectedImages.map(\.id), [files[0].id, files[2].id])
+
+        // 全选当前可见项
+        store.selectAllVisibleImages()
+        XCTAssertEqual(store.orderedSelectedImages.count, 3)
+
+        // 过滤后自动裁剪不可见选中项（按文件名排序后 cat_1=0, cat_3=1, dog_2=2）
+        store.setFilter("cat")
+        XCTAssertEqual(store.orderedSelectedImages.map(\.name), ["cat_1.jpg", "cat_3.jpg"])
+
+        // 退出多选清空集合
+        store.clearMultiSelection()
+        XCTAssertFalse(store.isMultiSelectActive)
+        XCTAssertTrue(store.orderedSelectedImages.isEmpty)
+    }
+
+    func testPreferredOrientationAndMultiPageRects() {
+        // 2 张横图 1 张竖图 -> 横向
+        let landscapeMajority = PrintService.preferredOrientation(for: [
+            NSSize(width: 1600, height: 900),
+            NSSize(width: 1200, height: 800),
+            NSSize(width: 600, height: 900),
+        ])
+        XCTAssertEqual(landscapeMajority, .landscape)
+
+        // 1 张横图 2 张竖图 -> 纵向
+        let portraitMajority = PrintService.preferredOrientation(for: [
+            NSSize(width: 1600, height: 900),
+            NSSize(width: 600, height: 900),
+            NSSize(width: 500, height: 800),
+        ])
+        XCTAssertEqual(portraitMajority, .portrait)
+
+        // 页帧按页码竖直排列
+        let pageSize = NSSize(width: 595, height: 842)
+        XCTAssertEqual(MultiPagePrintView.pageRect(page: 1, pageSize: pageSize),
+                       NSRect(x: 0, y: 0, width: 595, height: 842))
+        XCTAssertEqual(MultiPagePrintView.pageRect(page: 3, pageSize: pageSize),
+                       NSRect(x: 0, y: 1684, width: 595, height: 842))
+    }
+}

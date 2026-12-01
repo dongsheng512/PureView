@@ -126,13 +126,21 @@ struct PictoolApp: App {
                 }
             }
             CommandGroup(replacing: .printItem) {
-                Button("打印…") { store.requestPrint() }
+                Button(store.hasMultiSelection
+                       ? "打印已选 \(store.orderedSelectedImages.count) 张…"
+                       : "打印…") {
+                    store.requestPrint()
+                }
                     .keyboardShortcut("p", modifiers: .command)
-                    .disabled(store.currentImage == nil || store.isModalPresented)
-                Button("拼版打印…") { store.requestContactSheet() }
+                    .disabled(store.activePrintTargets.isEmpty || store.isModalPresented)
+                Button(store.hasMultiSelection
+                       ? "拼版打印已选 \(store.orderedSelectedImages.count) 张…"
+                       : "拼版打印…") {
+                    store.requestContactSheet()
+                }
                     .keyboardShortcut("p", modifiers: [.command, .shift])
                     .disabled(store.currentImage == nil || store.isModalPresented
-                              || store.visibleImages.count < 2)
+                              || store.contactSheetCandidateImages.count < 2)
             }
             // 顶栏那个侧栏按钮的提示写着 ⌃⌘S,但快捷键一直只在按钮上、没进菜单 ——
             // 菜单栏快捷键是 AppKit 那条路径,按钮的 tooltip 不会注册任何东西,按下去自然没反应。
@@ -160,6 +168,12 @@ struct PictoolApp: App {
                 Button("过滤文件名…") { store.requestFocusFilter() }
                     .keyboardShortcut("f", modifiers: .command)
                     .disabled(store.images.isEmpty || store.isImmersive || store.isModalPresented)
+                Button("全选图片") { store.selectAllVisibleImages() }
+                    .keyboardShortcut("a", modifiers: .command)
+                    .disabled(store.visibleImages.isEmpty || store.isImmersive
+                              || store.isModalPresented || textInputActive)
+                Button("取消多选") { store.clearMultiSelection() }
+                    .disabled(!store.isMultiSelectActive || store.isModalPresented)
                 Divider()
                 Button("适配窗口") { store.requestZoom(.fit) }
                     .keyboardShortcut("0", modifiers: [])

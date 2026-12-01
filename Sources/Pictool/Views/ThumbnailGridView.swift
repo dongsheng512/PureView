@@ -49,6 +49,15 @@ struct ThumbnailGridView: View {
                     .help("显示被隐藏的图片,或全部恢复")
                 }
                 if !store.images.isEmpty {
+                    Button {
+                        store.toggleMultiSelectMode()
+                    } label: {
+                        Image(systemName: store.isMultiSelectActive ? "checkmark.circle.fill" : "checkmark.circle")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(store.isMultiSelectActive ? Color.accentColor : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help(store.isMultiSelectActive ? "退出多选模式" : "多选图片（也可 ⌘ 点选 / ⇧ 连选）")
                     sortMenuButton
                 }
                 Image(systemName: expanded ? "chevron.down" : "chevron.up")
@@ -92,16 +101,40 @@ struct ThumbnailGridView: View {
                     ScrollView {
                         LazyVGrid(columns: columns, spacing: 10) {
                             ForEach(Array(store.visibleImages.enumerated()), id: \.element.id) { idx, file in
+                                let isMultiSelected = store.selectedImageIDs.contains(file.id)
                                 ThumbCell(
                                     file: file,
                                     isCurrent: file.id == store.selectedImageID,
+                                    isMultiSelected: isMultiSelected,
+                                    showCheckBadge: store.isMultiSelectActive,
                                     isVisible: idx < 30,
                                     revision: store.imageRevision(for: file.url),
                                     hasUnsavedEdit: annotationStore.hasSession(for: file.url)
                                 )
                                     .id(file.id)
-                                    .onTapGesture { store.selectImage(file.id) }
+                                    .onTapGesture {
+                                        store.handleThumbnailClick(file.id, modifiers: NSEvent.modifierFlags)
+                                    }
                                     .contextMenu {
+                                        if store.hasMultiSelection && isMultiSelected {
+                                            let count = store.orderedSelectedImages.count
+                                            Button {
+                                                store.requestPrint()
+                                            } label: {
+                                                Label("打印已选 \(count) 张…", systemImage: "printer")
+                                            }
+                                            Button {
+                                                store.requestContactSheet()
+                                            } label: {
+                                                Label("拼版打印已选 \(count) 张…", systemImage: "square.grid.2x2")
+                                            }
+                                            Button {
+                                                store.clearMultiSelection()
+                                            } label: {
+                                                Label("取消多选", systemImage: "xmark.circle")
+                                            }
+                                            Divider()
+                                        }
                                         Button {
                                             store.copyImageToPasteboard(file.id)
                                         } label: {
@@ -134,8 +167,75 @@ struct ThumbnailGridView: View {
                     }
                 }
             }
+            if store.isMultiSelectActive {
+                multiSelectBar
+            }
         }
         .frame(maxHeight: .infinity)
+    }
+
+    /// 多选底部紧凑操作条：显示已选张数、全选、打印、拼版打印与退出多选。
+    private var multiSelectBar: some View {
+        let selectedCount = store.orderedSelectedImages.count
+        let allSelected = !store.visibleImages.isEmpty && selectedCount == store.visibleImages.count
+        return VStack(spacing: 6) {
+            Divider()
+            HStack(spacing: 6) {
+                Text("已选 \(selectedCount) 张")
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Button(allSelected ? "取消全选" : "全选") {
+                    if allSelected {
+                        store.clearMultiSelection()
+                        store.isMultiSelectMode = true
+                    } else {
+                        store.selectAllVisibleImages()
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11))
+                .foregroundStyle(Color.accentColor)
+                .disabled(store.visibleImages.isEmpty)
+                Button {
+                    store.clearMultiSelection()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("退出多选")
+            }
+            HStack(spacing: 6) {
+                Button {
+                    store.requestPrint()
+                } label: {
+                    Label("打印", systemImage: "printer")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .disabled(selectedCount == 0 || store.isModalPresented)
+                .help(selectedCount > 1 ? "一图一页打印已选 \(selectedCount) 张 (⌘P)" : "打印选中图片 (⌘P)")
+
+                Button {
+                    store.requestContactSheet()
+                } label: {
+                    Label("拼版", systemImage: "square.grid.2x2")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+                .buttonStyle(.bordered)
+                .disabled(selectedCount < 2 || store.isModalPresented)
+                .help("将已选 \(selectedCount) 张排入拼版打印 (⇧⌘P)")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 8)
     }
 
     /// 标题计数:过滤中显示「可见/总数」,一眼看出被筛掉了多少。
@@ -287,6 +387,8 @@ struct ThumbCell: View {
 
     let file: ImageFile
     let isCurrent: Bool
+    var isMultiSelected: Bool = false
+    var showCheckBadge: Bool = false
     var isVisible: Bool = false
     var revision: Int = 0
     var hasUnsavedEdit: Bool = false
@@ -321,8 +423,29 @@ struct ThumbCell: View {
             .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.06)))
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(isCurrent ? Color.accentColor : .clear, lineWidth: 2.5)
+                    .strokeBorder(
+                        isMultiSelected ? Color.accentColor : (isCurrent ? Color.accentColor : .clear),
+                        lineWidth: isMultiSelected || isCurrent ? 2.5 : 0
+                    )
             )
+            .overlay(alignment: .topLeading) {
+                if showCheckBadge {
+                    ZStack {
+                        Circle()
+                            .fill(isMultiSelected ? Color.accentColor : Color.black.opacity(0.35))
+                            .frame(width: 16, height: 16)
+                        Circle()
+                            .strokeBorder(Color.white.opacity(0.9), lineWidth: 1.2)
+                            .frame(width: 16, height: 16)
+                        if isMultiSelected {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(.white)
+                        }
+                    }
+                    .padding(4)
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 if hasUnsavedEdit {
                     Circle()
@@ -338,12 +461,14 @@ struct ThumbCell: View {
                 .font(.system(size: 10))
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .foregroundStyle(isCurrent ? .primary : .secondary)
+                .foregroundStyle((isCurrent || isMultiSelected) ? .primary : .secondary)
         }
         .padding(5)
         .background(
             RoundedRectangle(cornerRadius: 8)
-                .fill(isCurrent ? Color.accentColor.opacity(0.15) : Color.clear)
+                .fill(isMultiSelected
+                      ? Color.accentColor.opacity(0.20)
+                      : (isCurrent ? Color.accentColor.opacity(0.15) : Color.clear))
         )
         .contentShape(Rectangle())
         .task(id: "\(file.id.path)#\(revision)") {

@@ -48,6 +48,59 @@ enum PrintService {
         }
     }
 
+    // MARK: - 多图打印（一图一页）
+
+    /// 按多选图片的横竖分布推导默认纸张方向：横图多于竖图则横向，否则纵向。
+    nonisolated static func preferredOrientation(for sizes: [NSSize]) -> NSPrintInfo.PaperOrientation {
+        var landscape = 0
+        var portrait = 0
+        for s in sizes where s.width > 0 && s.height > 0 {
+            if s.width >= s.height { landscape += 1 } else { portrait += 1 }
+        }
+        return landscape > portrait ? .landscape : .portrait
+    }
+
+    /// 多图打印（一图一页）：单张自动走原单图路径；多张用显式分页视图 `MultiPagePrintView`，
+    /// 每页等比居中铺满 1 张图，支持打印面板切换纸张尺寸/横竖方向实时重排与页码范围选择。
+    static func print(images: [NSImage]) {
+        guard !images.isEmpty else { return }
+        if images.count == 1, let single = images.first {
+            print(image: single)
+            return
+        }
+        let info = NSPrintInfo.shared.copy() as! NSPrintInfo
+        info.leftMargin = 0
+        info.rightMargin = 0
+        info.topMargin = 0
+        info.bottomMargin = 0
+        info.isVerticallyCentered = true
+        info.isHorizontallyCentered = true
+        info.horizontalPagination = .automatic
+        info.verticalPagination = .automatic
+        info.scalingFactor = 1
+        info.orientation = preferredOrientation(for: images.map { PrintPageView.imageAspect($0) })
+
+        let view = MultiPagePrintView(images: images, pageSize: info.paperSize)
+        let operation = NSPrintOperation(view: view, printInfo: info)
+        operation.canSpawnSeparateThread = false
+        operation.printPanel.options = [
+            .showsCopies, .showsPageRange, .showsPaperSize, .showsOrientation, .showsPreview,
+        ]
+        let follower = MultiPagePrintLayoutFollower(info: info, view: view)
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            follower.retainUntilFinished()
+            operation.runModal(
+                for: window,
+                delegate: follower,
+                didRun: #selector(MultiPagePrintLayoutFollower.printOperationDidRun(_:success:contextInfo:)),
+                contextInfo: nil
+            )
+        } else {
+            operation.run()
+            follower.invalidate()
+        }
+    }
+
     // MARK: - 拼版(联系表)
 
     /// 拼版:按**当前纸张**算出全套版式指标。
@@ -202,5 +255,116 @@ private final class PrintScaleFollower: NSObject, @unchecked Sendable {
         if abs(info.scalingFactor - scale) > 0.0001 {
             info.scalingFactor = scale
         }
+    }
+}
+
+/// 多图打印文档视图（一图一页）：显式分页，每页按纸张尺寸等比居中绘制一张图。
+final class MultiPagePrintView: NSView {
+
+    private let images: [NSImage]
+    private var pageSize: NSSize
+
+    init(images: [NSImage], pageSize: NSSize) {
+        self.images = images
+        self.pageSize = pageSize
+        let pages = CGFloat(max(1, images.count))
+        super.init(frame: NSRect(x: 0, y: 0, width: pageSize.width, height: pageSize.height * pages))
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isFlipped: Bool { true }
+
+    func updatePageSize(_ newSize: NSSize) {
+        guard newSize.width > 0, newSize.height > 0, newSize != pageSize else { return }
+        pageSize = newSize
+        let pages = CGFloat(max(1, images.count))
+        frame = NSRect(x: 0, y: 0, width: newSize.width, height: newSize.height * pages)
+        needsDisplay = true
+    }
+
+    override func knowsPageRange(_ range: NSRangePointer) -> Bool {
+        range.pointee = NSRange(location: 1, length: max(1, images.count))
+        return true
+    }
+
+    override func rectForPage(_ page: Int) -> NSRect {
+        Self.pageRect(page: page, pageSize: pageSize)
+    }
+
+    nonisolated static func pageRect(page: Int, pageSize: NSSize) -> NSRect {
+        NSRect(
+            x: 0,
+            y: CGFloat(max(1, page) - 1) * pageSize.height,
+            width: pageSize.width,
+            height: pageSize.height
+        )
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard pageSize.height > 0, !images.isEmpty else { return }
+        let rawFirst = Int(floor(dirtyRect.minY / pageSize.height))
+        let rawLast = Int(floor(max(dirtyRect.maxY - 0.001, 0) / pageSize.height))
+        let first = max(0, rawFirst)
+        let last = min(images.count - 1, rawLast)
+        guard first <= last else { return }
+        for idx in first...last {
+            let pageBox = NSRect(x: 0, y: CGFloat(idx) * pageSize.height,
+                                 width: pageSize.width, height: pageSize.height)
+            let image = images[idx]
+            let aspect = PrintPageView.imageAspect(image)
+            let target = ContactSheetLayout.fittedRect(aspect: aspect, in: pageBox)
+            image.draw(
+                in: target,
+                from: .zero,
+                operation: .sourceOver,
+                fraction: 1,
+                respectFlipped: true,
+                hints: [.interpolation: NSImageInterpolation.high]
+            )
+        }
+    }
+}
+
+/// 多图打印面板里切换纸张大小或横/竖方向时，动态更新 `MultiPagePrintView` 页尺寸。
+private final class MultiPagePrintLayoutFollower: NSObject, @unchecked Sendable {
+    @MainActor private static var active: [ObjectIdentifier: MultiPagePrintLayoutFollower] = [:]
+    private weak var view: MultiPagePrintView?
+    private var observations: [NSKeyValueObservation] = []
+
+    init(info: NSPrintInfo, view: MultiPagePrintView) {
+        self.view = view
+        super.init()
+        observations = [
+            info.observe(\.paperSize, options: [.new]) { [weak self] info, _ in
+                let size = info.paperSize
+                Task { @MainActor [weak self] in
+                    self?.view?.updatePageSize(size)
+                }
+            },
+            info.observe(\.orientation, options: [.new]) { [weak self] info, _ in
+                let size = info.paperSize
+                Task { @MainActor [weak self] in
+                    self?.view?.updatePageSize(size)
+                }
+            },
+        ]
+    }
+
+    @MainActor
+    func retainUntilFinished() {
+        Self.active[ObjectIdentifier(self)] = self
+    }
+
+    @MainActor
+    @objc func printOperationDidRun(_ operation: NSPrintOperation, success: Bool,
+                                    contextInfo: UnsafeMutableRawPointer?) {
+        invalidate()
+        Self.active.removeValue(forKey: ObjectIdentifier(self))
+    }
+
+    func invalidate() {
+        observations.removeAll()
     }
 }

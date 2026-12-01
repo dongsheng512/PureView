@@ -260,6 +260,8 @@ struct MainContentView: View {
                 exitFullScreen()
             } else if store.isImmersive {
                 store.toggleImmersive()
+            } else if store.isMultiSelectActive, !store.isEditing {
+                store.clearMultiSelection()
             }
         }
     }
@@ -635,9 +637,9 @@ struct MainContentView: View {
 
     // MARK: - 拼版打印
 
-    /// 当前图起还剩几张可选,作为「张数」上限。
+    /// 拼版候选集可用张数（多选时取已选图片数，否则从当前图起连续取）。
     private var contactSheetAvailableCount: Int {
-        max(1, min(store.imagesFromCurrent.count, ContactSheetOptions.countRange.upperBound))
+        max(1, min(store.contactSheetCandidateImages.count, ContactSheetOptions.countRange.upperBound))
     }
 
     private var contactSheetSheet: some View {
@@ -646,6 +648,7 @@ struct MainContentView: View {
         return ContactSheetOptionsForm(
             options: $contactSheetOptions,
             availableCount: contactSheetAvailableCount,
+            isMultiSelection: store.hasMultiSelection,
             metrics: metrics,
             preparing: contactSheetPreparing,
             onCancel: { showContactSheetOptions = false },
@@ -661,6 +664,10 @@ struct MainContentView: View {
 
     private func presentContactSheetOptions() {
         guard store.currentImage != nil, !contactSheetPreparing else { return }
+        if store.hasMultiSelection {
+            // 多选进拼版时默认满选全部已选图片（受 200 张上限约束）
+            contactSheetOptions.count = contactSheetAvailableCount
+        }
         contactSheetOptions = contactSheetOptions
             .clamped(availableCount: contactSheetAvailableCount)
         showContactSheetOptions = true
@@ -668,7 +675,7 @@ struct MainContentView: View {
 
     private func prepareAndPrintContactSheet(options: ContactSheetOptions) {
         guard !contactSheetPreparing else { return }
-        let picked = Array(store.imagesFromCurrent.prefix(options.count))
+        let picked = Array(store.contactSheetCandidateImages.prefix(options.count))
         guard !picked.isEmpty else { return }
         let sources = picked.map { ContactSheetImageLoader.Source(url: $0.url, title: $0.name) }
 
@@ -697,29 +704,49 @@ struct MainContentView: View {
     }
 
     private func prepareAndPrint() {
-        guard let file = store.currentImage, !isPreparingPrint else { return }
+        let targets = Array(store.activePrintTargets.prefix(ContactSheetOptions.countRange.upperBound))
+        guard !targets.isEmpty, !isPreparingPrint else { return }
         isPreparingPrint = true
         store.isModalPresented = true
         printGeneration += 1
         let generation = printGeneration
-        let url = file.url
         // 长边按当前纸张的 300dpi 算。A4 约 3500px,小相纸更少,多出来的像素进不了纸。
         let maxPixel = PrintPageView.printMaxPixel(paperSize: NSPrintInfo.shared.paperSize)
-        Task {
-            let decoded = await Task.detached(priority: .userInitiated) { () -> Result<NSImage, Error> in
-                Result { try ImageLoader.decode(url: url, maxPixelSize: maxPixel) }
-            }.value
-            guard generation == printGeneration else { return }
-            isPreparingPrint = false
-            // 打印面板是模态的,从 runModal 返回即代表已关闭。
-            store.isModalPresented = false
-            switch decoded {
-            case .failure(let error):
-                printError = error.localizedDescription
-            case .success(let image):
-                PrintService.print(image: image)
+
+        if targets.count == 1, let file = targets.first {
+            let url = file.url
+            Task {
+                let decoded = await Task.detached(priority: .userInitiated) { () -> Result<NSImage, Error> in
+                    Result { try ImageLoader.decode(url: url, maxPixelSize: maxPixel) }
+                }.value
+                guard generation == printGeneration else { return }
+                isPreparingPrint = false
                 store.isModalPresented = false
+                switch decoded {
+                case .failure(let error):
+                    printError = error.localizedDescription
+                case .success(let image):
+                    PrintService.print(image: image)
+                    store.isModalPresented = false
+                }
             }
+            return
+        }
+
+        // 多图打印（一图一页）：4 路并发按纸张 300dpi 限尺寸解码，防止多图高像素 OOM
+        let sources = targets.map { ContactSheetImageLoader.Source(url: $0.url, title: $0.name) }
+        Task {
+            let loaded = await ContactSheetImageLoader.load(sources, maxPixel: maxPixel)
+            guard generation == printGeneration else { return }
+            let images = loaded.compactMap { $0?.image }
+            isPreparingPrint = false
+            store.isModalPresented = false
+            guard !images.isEmpty else {
+                printError = "选中的图片都无法打开,不能打印。"
+                return
+            }
+            PrintService.print(images: images)
+            store.isModalPresented = false
         }
     }
 
